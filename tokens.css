@@ -1,0 +1,100 @@
+/* ==========================================================================
+   长线手记 · Design Tokens (严格遵循《设计规范 v1》第 2、3 节)
+   默认主色：松石深墨绿 (pine)，支持一键切换 青瓷茶灰青 (celadon) / 深海岩灰蓝 (slate)
+   涨跌遵循美股惯例：绿涨红跌；零渐变、零阴影、零发光
+   ========================================================================== */
+
+:root,
+[data-mode="light"] {
+  --bg: #FAF8F3;
+  --surface: #FFFFFF;
+  --surface-muted: #F2EEE5;
+  --border: #E7E2D6;
+  --text: #1C1C1A;
+  --text-2: #6E6A60;
+  --gain: #15803D;
+  --loss: #B91C1C;
+  --warn: #B45309;
+  --warn-bg: #FEF7EC;
+  --line-invested: #A8A294;
+
+  /* 默认主色：松石深墨绿 (Pine Forest) */
+  --accent: #1D4739;
+  --accent-mid: #5B8273;
+  --accent-soft: #9AB7AC;
+  --accent-bg: #EAF1EE;
+  --accent-border: #CFE0D9;
+  --accent-fg: #FFFFFF;
+}
+
+[data-mode="light"][data-accent="celadon"] {
+  --accent: #355C5D;
+  --accent-mid: #739899;
+  --accent-soft: #A7C2C3;
+  --accent-bg: #EBF2F2;
+  --accent-border: #CDE0E0;
+  --accent-fg: #FFFFFF;
+}
+
+[data-mode="light"][data-accent="slate"] {
+  --accent: #27445A;
+  --accent-mid: #68869C;
+  --accent-soft: #A3B8C8;
+  --accent-bg: #EDF2F6;
+  --accent-border: #D3DFE8;
+  --accent-fg: #FFFFFF;
+}
+
+[data-mode="dark"] {
+  --bg: #121417;
+  --surface: #1A1D21;
+  --surface-muted: #22262B;
+  --border: #2C3137;
+  --text: #E8E6E1;
+  --text-2: #9A968C;
+  --gain: #4ADE80;
+  --loss: #F87171;
+  --warn: #FBBF24;
+  --warn-bg: #292114;
+  --line-invested: #6B675E;
+
+  /* 深色默认：松石墨绿 */
+  --accent: #74B49B;
+  --accent-mid: #4B7A67;
+  --accent-soft: #315246;
+  --accent-bg: #1B2B25;
+  --accent-border: #2A4239;
+  --accent-fg: #101A16;
+}
+
+[data-mode="dark"][data-accent="celadon"] {
+  --accent: #86B7B8;
+  --accent-mid: #557E7F;
+  --accent-soft: #355152;
+  --accent-bg: #1B292A;
+  --accent-border: #2B4142;
+  --accent-fg: #101A1B;
+}
+
+[data-mode="dark"][data-accent="slate"] {
+  --accent: #8FB0C9;
+  --accent-mid: #58768E;
+  --accent-soft: #384C5C;
+  --accent-bg: #1D2832;
+  --accent-border: #2D3E4D;
+  --accent-fg: #11181F;
+}
+
+:root {
+  --font-sans: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace;
+
+  --fs-hero: 28px;
+  --fs-title: 15px;
+  --fs-body: 13px;
+  --fs-label: 11.5px;
+
+  --radius-card: 12px;
+  --radius-ctrl: 8px;
+  --radius-pill: 6px;
+}

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": "2026-01-01.template",
+  "lastUpdated": "",
+  "lastCsvImportDate": "",
+  "planStartMonth": "",
+  "settings": {
+    "defaultAccent": "pine",
+    "targets": {
+      "core": 80,
+      "satellite": 10,
+      "cash": 10
+    },
+    "deviationWarnPct": 5,
+    "monthlyDcaDay": 15,
+    "monthlyDcaAmountUsd": 0,
+    "coreSatWeightPct": 0
+  },
+  "market": {
+    "asOf": "",
+    "fxUsdCnyFallback": 7.2,
+    "sp500": {},
+    "quotes": {},
+    "fxAsOf": ""
+  },
+  "capitalFlows": [],
+  "cashBalances": [],
+  "transactions": [],
+  "tbills": [],
+  "dividends": [],
+  "historySnapshots": [],
+  "monthlyCycle": {
+    "cycleKey": "",
+    "dueDate": "",
+    "plannedUsd": 0,
+    "completed": false,
+    "completedAt": null,
+    "actualFillPrice": null,
+    "todos": []
+  },
+  "notes": {},
+  "satelliteHealthCheck": {
+    "lastCheckedQuarter": "",
+    "noFraudRestatement": false,
+    "dcGrowthAndMarginHealthy": false,
+    "nextWatchEvent": ""
+  }
+}

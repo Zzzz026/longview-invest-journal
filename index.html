@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-mode="light" data-accent="pine">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.frankfurter.dev https://api.frankfurter.app https://scanner.tradingview.com; form-action 'none'; object-src 'none'; base-uri 'none'" />
+  <title>长线手记 · 个人美股定投与资产配置工作台</title>
+  <meta name="description" content="个人长期美股定投记录、标普五色红绿灯纪律与跨账户资产配置手记。" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231D4739'/%3E%3Cpath d='M7 22l6-7 5 4 7-9' fill='none' stroke='%23FAF8F3' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./tokens.css" />
+  <link rel="stylesheet" href="./main.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶栏：平台名 · 导航 · USD|CNY · 三套主色圆点 · 深浅色 · 更新时间 -->
+    <header class="topbar">
+      <div class="brand-wrap">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <h1 class="brand-title">长线手记</h1>
+        <span class="brand-sub">本机账本</span>
+      </div>
+
+      <nav class="nav-tabs" aria-label="主导航">
+        <button type="button" class="nav-tab active" data-tab="overview" id="navOverview">总览</button>
+        <button type="button" class="nav-tab" data-tab="detail" id="navDetail">持仓详情</button>
+        <button type="button" class="nav-tab" data-tab="income" id="navIncome">股息与利息</button>
+        <button type="button" class="nav-tab" data-tab="import" id="navImport">导入与账本</button>
+        <button type="button" class="nav-tab" data-tab="sandbox" id="navSandbox">沙盘工具</button>
+      </nav>
+
+      <div class="topbar-controls">
+        <div class="seg-control" role="group" aria-label="显示币种切换">
+          <button type="button" class="seg-btn active" data-curr="USD" id="btnCurrUsd">USD</button>
+          <button type="button" class="seg-btn" data-curr="CNY" id="btnCurrCny">CNY</button>
+        </div>
+
+        <div class="swatch-group" role="group" aria-label="主题强调色切换" title="切换主色调：松石墨绿 / 青瓷灰青 / 深海灰蓝">
+          <button type="button" class="swatch-dot active" data-swatch="pine" id="swatchPine" style="background-color:#1D4739;" title="松石深墨绿（默认）"></button>
+          <button type="button" class="swatch-dot" data-swatch="celadon" id="swatchCeladon" style="background-color:#355C5D;" title="青瓷茶灰青"></button>
+          <button type="button" class="swatch-dot" data-swatch="slate" id="swatchSlate" style="background-color:#27445A;" title="深海岩灰蓝"></button>
+        </div>
+
+        <button type="button" class="icon-btn" id="btnToggleMode">深色</button>
+        <button type="button" class="icon-btn num" id="btnLiveSync" title="只查标普 500 和汇率；持仓使用导入快照">刷新指数和汇率 ⟳</button>
+        <span class="sync-stamp num" id="syncStamp">本机账本</span>
+      </div>
+    </header>
+
+    <!-- 超过 35 天未导入 CSV 自动提示条 -->
+    <div id="staleNotice" class="notice-strip hidden" role="status"></div>
+
+    <!-- 动态视图容器 -->
+    <main id="mainView" class="page-stack"></main>
+
+    <!-- 页脚：汇率与口径说明 -->
+    <footer class="footer">
+      <span>持仓使用导入快照 · 指数和汇率联网更新</span>
+      <span class="num" id="footerFxInfo">汇率 7.2000 · 示例基准</span>
+    </footer>
+  </div>
+
+  <!-- 模态弹窗宿主 -->
+  <div id="modalHost" class="hidden"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,339 @@
+/* ==========================================================================
+   长线手记 · 嘉信 (Charles Schwab) CSV 容错解析与去重器 (《设计规范 v1》第 6 节)
+   - 按列名匹配，忽略未知列
+   - 自动跳过首尾账户说明行、"Account Total"、"Total Transactions"、"Cash & Cash Investments"
+   - 兼容 "$1,234.56", "-$12.30", "($12.30)" 等负数与金额格式
+   - 识别 9 位 CUSIP + "TREASURY BILL" 到期日、股息、NRA Tax Adj 预扣税、MoneyLink 入金
+   ========================================================================== */
+
+export function parseCurrencyNumber(raw) {
+  if (raw === null || raw === undefined) return 0;
+  let str = String(raw).trim();
+  if (!str || str === '--' || str === 'N/A') return 0;
+  let negative = false;
+  if (str.startsWith('(') && str.endsWith(')')) {
+    negative = true;
+    str = str.slice(1, -1);
+  }
+  if (str.includes('-')) {
+    negative = true;
+  }
+  const cleaned = str.replace(/[^0-9.]/g, '');
+  const val = parseFloat(cleaned);
+  if (Number.isNaN(val)) return 0;
+  return negative ? -val : val;
+}
+
+export function normalizeSchwabDate(raw) {
+  if (!raw) return null;
+  // 嘉信日期有时写成 "01/15/2026 as of 01/14/2026"
+  const firstPart = String(raw).split(/as of/i)[0].trim();
+  const mdy = firstPart.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (mdy) {
+    const mm = mdy[1].padStart(2, '0');
+    const dd = mdy[2].padStart(2, '0');
+    return `${mdy[3]}-${mm}-${dd}`;
+  }
+  const iso = firstPart.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (iso) return firstPart;
+  return null;
+}
+
+function splitCsvLines(text) {
+  const rows = [];
+  let row = [];
+  let cur = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(cur.trim());
+        cur = '';
+      } else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && next === '\n') i++;
+        row.push(cur.trim());
+        if (row.some(cell => cell !== '')) rows.push(row);
+        row = [];
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+  }
+  if (cur !== '' || row.length > 0) {
+    row.push(cur.trim());
+    if (row.some(cell => cell !== '')) rows.push(row);
+  }
+  return rows;
+}
+
+function extractMaturityFromDesc(desc) {
+  if (!desc) return null;
+  const m = desc.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
+  if (m) {
+    const yr = m[3].length === 2 ? '20' + m[3] : m[3];
+    return `${yr}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+  }
+  return null;
+}
+
+export function classifySchwabAction(action, symbol, description) {
+  const act = (action || '').toLowerCase();
+  const sym = (symbol || '').trim().toUpperCase();
+  const desc = (description || '').toUpperCase();
+
+  const isTbill = (/^[A-Z0-9]{9}$/.test(sym) && sym.startsWith('912')) || desc.includes('TREASURY BILL') || desc.includes('US TREASURY');
+
+  if (act.includes('moneylink') || act.includes('wire') || act.includes('funds received') || act.includes('ach') || act.includes('journal')) {
+    return 'deposit';
+  }
+  if (act.includes('nra tax') || act.includes('foreign tax') || act.includes('withholding') || act.includes('tax adj')) {
+    return 'tax';
+  }
+  if (act.includes('dividend')) {
+    return 'dividend';
+  }
+  if (act.includes('interest')) {
+    return 'interest';
+  }
+  if (isTbill && (act.includes('buy') || act.includes('redemption') || act.includes('matured'))) {
+    return 'tbill';
+  }
+  if (act.includes('buy') || act.includes('sell') || act.includes('reinvest')) {
+    return 'trade';
+  }
+  return 'other';
+}
+
+export function makeTxSignature(date, action, symbol, quantity, amount) {
+  const q = Number(quantity || 0).toFixed(4);
+  const a = Number(amount || 0).toFixed(2);
+  return `${date}|${(action || '').trim().toUpperCase()}|${(symbol || '').trim().toUpperCase()}|${q}|${a}`;
+}
+
+/**
+ * 解析嘉信 CSV（自动识别 Transactions 或 Positions 表）并与当前 state 比对生成预览
+ */
+export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
+  const rows = splitCsvLines(csvText);
+  if (rows.length < 2) {
+    throw new Error('CSV 内容为空或格式无法识别');
+  }
+
+  // 查找真实表头行（跳过开头说明行）
+  let headerIdx = -1;
+  let csvType = null;
+
+  for (let i = 0; i < Math.min(rows.length, 15); i++) {
+    const lowerCols = rows[i].map(c => c.toLowerCase());
+    if (lowerCols.includes('date') && lowerCols.includes('action') && lowerCols.includes('amount')) {
+      headerIdx = i;
+      csvType = 'transactions';
+      break;
+    }
+    if (lowerCols.includes('symbol') && lowerCols.includes('quantity') && lowerCols.includes('market value')) {
+      headerIdx = i;
+      csvType = 'positions';
+      break;
+    }
+  }
+
+  if (headerIdx === -1) {
+    throw new Error('未找到嘉信标准列名（需包含 Date/Action/Amount 或 Symbol/Quantity/Market Value）');
+  }
+
+  const headers = rows[headerIdx].map(h => h.trim());
+  const colIndex = (name) => headers.findIndex(h => h.toLowerCase() === name.toLowerCase());
+
+  if (csvType === 'transactions') {
+    const iDate = colIndex('Date');
+    const iAction = colIndex('Action');
+    const iSym = colIndex('Symbol');
+    const iDesc = colIndex('Description');
+    const iQty = colIndex('Quantity');
+    const iPrice = colIndex('Price');
+    const iFees = colIndex('Fees & Comm');
+    const iAmt = colIndex('Amount');
+
+    const existingSigs = new Set();
+    for (const tx of currentState.transactions || []) {
+      existingSigs.add(makeTxSignature(tx.date, tx.action, tx.symbol, tx.quantity, tx.amount));
+    }
+    for (const fl of currentState.capitalFlows || []) {
+      existingSigs.add(makeTxSignature(fl.date, 'DEPOSIT', '', 0, fl.amountUsd));
+    }
+    for (const dv of currentState.dividends || []) {
+      if (dv.rawSig) existingSigs.add(dv.rawSig);
+    }
+
+    const newTrades = [];
+    const newDeposits = [];
+    const newIncomeRaw = [];
+    const newTbills = [];
+    let skippedDuplicates = 0;
+
+    for (let r = headerIdx + 1; r < rows.length; r++) {
+      const line = rows[r];
+      const firstCell = (line[0] || '').toLowerCase();
+      if (firstCell.includes('total') || firstCell.includes('transactions for')) continue;
+
+      const date = normalizeSchwabDate(line[iDate]);
+      if (!date) continue;
+
+      const action = line[iAction] || '';
+      const symbol = (line[iSym] || '').trim().toUpperCase();
+      const description = line[iDesc] || '';
+      const quantity = Math.abs(parseCurrencyNumber(line[iQty]));
+      const price = Math.abs(parseCurrencyNumber(line[iPrice]));
+      const fees = Math.abs(parseCurrencyNumber(line[iFees]));
+      const amount = parseCurrencyNumber(line[iAmt]);
+
+      const kind = classifySchwabAction(action, symbol, description);
+      const sig = kind === 'deposit'
+        ? makeTxSignature(date, 'DEPOSIT', '', 0, Math.abs(amount))
+        : makeTxSignature(date, action, symbol, quantity, amount);
+
+      if (existingSigs.has(sig)) {
+        skippedDuplicates++;
+        continue;
+      }
+
+      if (kind === 'trade') {
+        newTrades.push({
+          id: `csv-tx-${Date.now()}-${r}`,
+          date,
+          account: 'Schwab',
+          action,
+          symbol,
+          description,
+          quantity,
+          price: price || (quantity > 0 ? Math.abs(amount) / quantity : 0),
+          fees,
+          amount,
+          fxCnyAtTx: fallbackFx
+        });
+      } else if (kind === 'deposit' && Math.abs(amount) > 0) {
+        newDeposits.push({
+          id: `csv-flow-${Date.now()}-${r}`,
+          date,
+          account: 'Schwab',
+          type: amount >= 0 ? 'deposit' : 'withdrawal',
+          amountUsd: Math.abs(amount),
+          fxCnyAtTx: fallbackFx,
+          note: description || action
+        });
+      } else if (kind === 'dividend' || kind === 'tax' || kind === 'interest') {
+        newIncomeRaw.push({ date, action, symbol: symbol || 'T-BILL', description, amount, kind, sig });
+      } else if (kind === 'tbill') {
+        if (action.toLowerCase().includes('buy')) {
+          const mat = extractMaturityFromDesc(description) || date;
+          const face = quantity >= 100 ? quantity : (quantity > 0 ? quantity * 1000 : Math.round(Math.abs(amount) / 100) * 100);
+          const cost = Math.abs(amount);
+          const days = Math.max(1, (new Date(mat) - new Date(date)) / 86400000);
+          const estYield = cost > 0 ? (((face - cost) / cost) * (365 / days) * 100) : 4.15;
+          newTbills.push({
+            id: `tb-${symbol}-${mat}`,
+            cusip: symbol || 'TREASURY',
+            purchaseDate: date,
+            maturityDate: mat,
+            faceValueUsd: face || 1000,
+            costUsd: cost,
+            yieldPct: Number(estYield.toFixed(2))
+          });
+        }
+      }
+    }
+
+    // 合并同日期同标的的股息与 NRA Tax Adj 预扣税
+    const incomeMap = new Map();
+    for (const item of newIncomeRaw) {
+      const key = `${item.date}|${item.symbol}`;
+      if (!incomeMap.has(key)) {
+        incomeMap.set(key, {
+          id: `div-${item.date}-${item.symbol}`,
+          date: item.date,
+          symbol: item.symbol,
+          sourceType: item.kind === 'interest' ? 'tbill' : (item.symbol === 'SPY' ? 'core' : 'stock'),
+          grossUsd: 0,
+          withholdingUsd: 0,
+          netUsd: 0,
+          rawSig: item.sig
+        });
+      }
+      const rec = incomeMap.get(key);
+      if (item.kind === 'tax' || item.amount < 0) {
+        rec.withholdingUsd += Math.abs(item.amount);
+      } else {
+        rec.grossUsd += item.amount;
+      }
+      rec.netUsd = rec.grossUsd - rec.withholdingUsd;
+    }
+
+    return {
+      csvType: 'transactions',
+      headersFound: headers,
+      newTrades,
+      newDeposits,
+      newDividends: Array.from(incomeMap.values()),
+      newTbills,
+      skippedDuplicates
+    };
+  }
+
+  // Positions CSV 解析预览（更新最新行情报价与嘉信现金余额）
+  const iSym = colIndex('Symbol');
+  const iDesc = colIndex('Description');
+  const iQty = colIndex('Quantity');
+  const iPrice = colIndex('Price');
+  const iMv = colIndex('Market Value');
+  const iCost = colIndex('Cost Basis');
+
+  const updatedPositions = [];
+  let schwabCashUsd = null;
+
+  for (let r = headerIdx + 1; r < rows.length; r++) {
+    const line = rows[r];
+    const symRaw = (line[iSym] || '').trim();
+    if (!symRaw) continue;
+    const lowerSym = symRaw.toLowerCase();
+    if (lowerSym.includes('account total')) continue;
+    if (lowerSym.includes('cash & cash investments') || lowerSym === 'cash') {
+      schwabCashUsd = parseCurrencyNumber(line[iMv]);
+      continue;
+    }
+    const qty = parseCurrencyNumber(line[iQty]);
+    const price = parseCurrencyNumber(line[iPrice]);
+    const mv = parseCurrencyNumber(line[iMv]);
+    const cost = parseCurrencyNumber(line[iCost]);
+
+    updatedPositions.push({
+      symbol: symRaw.toUpperCase(),
+      description: line[iDesc] || symRaw,
+      quantity: qty,
+      price,
+      marketValueUsd: mv,
+      costBasisUsd: cost
+    });
+  }
+
+  return {
+    csvType: 'positions',
+    headersFound: headers,
+    updatedPositions,
+    schwabCashUsd
+  };
+}

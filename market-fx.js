@@ -1,0 +1,210 @@
+/* 行情、交易所延迟标签及日汇率缓存。 */
+const FX_CACHE_KEY = 'longview_fx_cache_v1';
+const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
+const TV_SCAN_URL = 'https://scanner.tradingview.com/america/scan';
+const pad = value => String(value).padStart(2, '0');
+
+export function getLocalDateStr(date = new Date()) {
+  return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-');
+}
+
+function cachedValue(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key) || 'null');
+  } catch (_) {
+    return null;
+  }
+}
+
+function cacheValue(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {
+    // A blocked or full local store should not stop the current page.
+  }
+}
+
+export async function fetchDailyUsdCny(fallbackRate = 7.20, forceRefresh = false, fallbackDate) {
+  const today = getLocalDateStr();
+  const stored = cachedValue(FX_CACHE_KEY);
+  const cached = stored && Number(stored.rate) > 0 && stored.fullDate ? stored : null;
+  if (!forceRefresh && cached?.fetchedOn === today) {
+    return { ...cached, asOf: cached.fullDate };
+  }
+
+  const endpoints = [
+    'https://api.frankfurter.dev/v1/latest?base=USD&symbols=CNY',
+    'https://api.frankfurter.app/latest?from=USD&to=CNY'
+  ];
+
+  for (const url of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) continue;
+      const data = await response.json();
+      const rate = Number(data?.rates?.CNY);
+      if (!Number.isFinite(rate) || rate <= 1 || !/^\d{4}-\d{2}-\d{2}$/.test(data.date || '')) continue;
+      const result = {
+        rate, asOf: data.date, fullDate: data.date,
+        fetchedOn: today, source: 'Frankfurter ECB'
+      };
+      cacheValue(FX_CACHE_KEY, result);
+      return result;
+    } catch (_) {
+      // Try the other endpoint before falling back to a cached rate.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return cached
+    ? { ...cached, asOf: cached.fullDate, source: '缓存汇率' }
+    : { rate: fallbackRate, asOf: fallbackDate || '', source: '本地基准快照' };
+}
+
+function describeDelay(items) {
+  const modes = items.map(item => item.updateMode || '');
+  const delays = modes.map(mode => Number(/^delayed_streaming_(\d+)$/.exec(mode)?.[1] || 0));
+  const longest = Math.max(0, ...delays);
+  const known = modes.every((mode, index) => mode === 'streaming' || delays[index] > 0);
+  if (longest) {
+    const label = '数据源标注延迟 ' + Math.ceil(longest / 60) + ' 分钟';
+    return known ? label : label + '（部分标的延迟未知）';
+  }
+  return known && modes.length ? '数据源标注实时' : '报价延迟未知';
+}
+
+export async function fetchLiveUsMarketData(symbols = ['MSFT', 'SPY', 'BIL']) {
+  const requested = [...new Set(symbols
+    .map(value => String(value || '').trim().toUpperCase())
+    .filter(value => value && !/^[0-9A-Z]{9}$/.test(value) && value !== 'CASH' && value !== 'USD'))];
+  const cached = cachedValue(QUOTE_CACHE_KEY);
+  const previous = Object.fromEntries(requested.flatMap(symbol =>
+    Number(cached?.quotes?.[symbol]?.price) > 0 ? [[symbol, cached.quotes[symbol]]] : []
+  ));
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  async function scan(payload) {
+    const response = await fetch(TV_SCAN_URL, {
+      method: 'POST', body: JSON.stringify(payload), signal: controller.signal
+    });
+    if (!response.ok) throw new Error('报价请求失败');
+    const result = await response.json();
+    return Array.isArray(result?.data) ? result.data : [];
+  }
+
+  const [tickers, index] = await Promise.allSettled([
+    requested.length ? scan({
+      filter: [{ left: 'name', operation: 'in_range', right: requested }],
+      options: { lang: 'en' },
+      markets: ['america'],
+      columns: ['name', 'exchange', 'close', 'change', 'price_52_week_high', 'price_52_week_low',
+        'price_earnings_ttm', 'premarket_close', 'postmarket_close', 'update_mode'],
+      sort: { sortBy: 'market_cap_basic', sortOrder: 'desc' }
+    }) : Promise.resolve([]),
+    scan({
+      symbols: { tickers: ['SP:SPX'] },
+      columns: ['name', 'close', 'change', 'price_52_week_high', 'price_52_week_low', 'update_mode']
+    })
+  ]);
+  clearTimeout(timer);
+
+  const quotes = Object.create(null);
+  for (const item of tickers.value || []) {
+    const [name, exchange, price, change, high, low, pe, pre, post, mode] = item?.d || [];
+    const symbol = String(name || '').toUpperCase();
+    const close = Number(price);
+    if (!requested.includes(symbol) || Object.hasOwn(quotes, symbol) || !Number.isFinite(close) || close <= 0) continue;
+    quotes[symbol] = {
+      symbol, exchange: exchange || '', price: close,
+      dayChangePct: change == null ? null : Number(Number(change).toFixed(2)),
+      high52w: Number(high) || null, low52w: Number(low) || null, peTtm: Number(pe) || null,
+      premarketPrice: Number(pre) || null, postmarketPrice: Number(post) || null, updateMode: mode || ''
+    };
+  }
+
+  const row = index.value?.find(item => item?.s === 'SP:SPX')?.d;
+  const level = Number(row?.[1]);
+  const sp500 = Number.isFinite(level) && level > 0 ? {
+    current: level, dayChangePct: row[2] == null ? null : Number(row[2]),
+    high52w: Number(row[3]) || null, low52w: Number(row[4]) || null, updateMode: row[5] || ''
+  } : null;
+
+  if (!Object.keys(quotes).length && !sp500) {
+    const previousIndex = Number(cached?.sp500?.current) > 0 ? cached.sp500 : null;
+    if (!Object.keys(previous).length && !previousIndex) {
+      return { ok: false, error: '行情接口未返回有效报价' };
+    }
+    const previouslyMissing = Array.isArray(cached.missing) ? cached.missing : [];
+    const missing = new Set(requested.filter(symbol => !Object.hasOwn(previous, symbol)));
+    for (const symbol of previouslyMissing) {
+      if (requested.includes(symbol) || symbol === '标普 500') missing.add(symbol);
+    }
+    if (!previousIndex) missing.add('标普 500');
+    return {
+      ...cached, quotes: previous, sp500: previousIndex, ok: false, fromCache: true,
+      missing: [...missing], syncedDate: cached.pulledAt ? cached.syncedDate : ''
+    };
+  }
+
+  const missing = requested.filter(symbol => !Object.hasOwn(quotes, symbol));
+  if (!sp500) missing.push('标普 500');
+  const now = new Date();
+  const result = {
+    ok: missing.length === 0, partial: missing.length > 0, missing,
+    quotes: { ...previous, ...quotes }, sp500: sp500 || cached?.sp500 || null,
+    syncedAtTime: [pad(now.getHours()), pad(now.getMinutes())].join(':'),
+    syncedDate: getLocalDateStr(now),
+    pulledAt: now.toISOString(),
+    delayLabel: describeDelay([...Object.values(quotes), ...(sp500 ? [sp500] : [])]),
+    source: 'TradingView'
+  };
+  cacheValue(QUOTE_CACHE_KEY, result);
+  return result;
+}
+
+
+export function applyLiveMarketToState(appState, liveData) {
+  if (!appState || !liveData || !liveData.quotes) return false;
+  if (!appState.market) appState.market = { quotes: {}, sp500: {} };
+  if (!appState.market.quotes) appState.market.quotes = {};
+
+  let changed = false;
+  for (const [sym, q] of Object.entries(liveData.quotes)) {
+    const existing = appState.market.quotes[sym] || {
+      name: sym,
+      category: sym === 'SPY' ? 'core' : (sym === 'BIL' ? 'cash' : 'satellite')
+    };
+    existing.price = q.price;
+    if (q.dayChangePct !== null) existing.dayChangePct = q.dayChangePct;
+    if (q.high52w) existing.high52w = q.high52w;
+    if (q.low52w) existing.low52w = q.low52w;
+    if (q.peTtm) existing.peTtm = q.peTtm;
+    if (q.premarketPrice) existing.premarketPrice = q.premarketPrice;
+    if (q.postmarketPrice) existing.postmarketPrice = q.postmarketPrice;
+    appState.market.quotes[sym] = existing;
+    changed = true;
+  }
+
+  if (liveData.sp500) {
+    const sp = appState.market.sp500 || {};
+    sp.current = liveData.sp500.current;
+    if (liveData.sp500.high52w) sp.high52w = liveData.sp500.high52w;
+    sp.dayChangePct = liveData.sp500.dayChangePct;
+    // 基于一致预期远期 EPS 基准动态推算实时远期 P/E
+    const epsBase = Number(sp.forwardEpsConsensus) || 280;
+    if (epsBase > 0) {
+      sp.forwardPe = Number((sp.current / epsBase).toFixed(1));
+    }
+    appState.market.sp500 = sp;
+    changed = true;
+  }
+
+  if (changed && liveData.ok && !liveData.fromCache && liveData.syncedDate) {
+    appState.market.asOf = liveData.syncedDate;
+  }
+  return changed;
+}
