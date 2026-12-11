@@ -13,10 +13,18 @@ import {
 import { parseSchwabCsvPreview } from './csv-parser.js';
 import {
   getLocalDateStr,
+  collectLedgerSymbols,
   fetchDailyUsdCny,
   fetchLiveUsMarketData,
   applyLiveMarketToState
 } from './market-fx.js';
+import {
+  loadGistSyncConfig,
+  saveGistSyncConfig,
+  clearGistSyncConfig,
+  pushLedgerToGist,
+  pullLedgerFromGist
+} from './cloud-sync.js';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
@@ -32,14 +40,16 @@ const ui = {
   currency: 'USD',          // 'USD' | 'CNY'
   mode: 'light',            // 'light' | 'dark'
   accent: 'pine',           // 'pine' | 'celadon' | 'slate'
+  liveHoldingsQuotes: false,
   showHomeChart: false,     // 默认隐藏首页趋势图（遵从用户偏好）
   showRuleTable: false,
   chartRange: 'ALL',
   fxInfo: { rate: 7.20, asOf: '01-15', source: '示例基准' },
-  liveSync: { status: 'idle', time: '', source: '' },
+  liveSync: { status: 'idle', time: '', source: '', includesHoldings: false },
   csvPreview: null,
   csvError: null,
   backupStatus: '',
+  gistSync: { busy: false, status: '', tone: 'muted' },
   sandbox: {
     years: 5,
     monthlyUsd: 450,
@@ -61,6 +71,7 @@ function loadPrefs() {
       if (p.currency === 'USD' || p.currency === 'CNY') ui.currency = p.currency;
       if (p.mode === 'light' || p.mode === 'dark') ui.mode = p.mode;
       if (['pine', 'celadon', 'slate'].includes(p.accent)) ui.accent = p.accent;
+      ui.liveHoldingsQuotes = p.allowHoldingSymbolRequests === true;
     }
   } catch (_) {}
   applyThemeAttributes();
@@ -71,7 +82,8 @@ function savePrefs() {
     localStorage.setItem(STORAGE_PREFS_KEY, JSON.stringify({
       currency: ui.currency,
       mode: ui.mode,
-      accent: ui.accent
+      accent: ui.accent,
+      allowHoldingSymbolRequests: ui.liveHoldingsQuotes
     }));
   } catch (_) {}
 }
@@ -178,24 +190,28 @@ function renderApp() {
   const modeBtn = document.getElementById('btnToggleMode');
   if (modeBtn) modeBtn.textContent = ui.mode === 'light' ? '深色' : '浅色';
 
+  const ledgerSymbols = collectLedgerSymbols(appState);
+  const holdingsLiveActive = ui.liveHoldingsQuotes && ledgerSymbols.length > 0;
+
   const stampEl = document.getElementById('syncStamp');
   if (stampEl) {
     const ls = ui.liveSync;
+    const prefix = ls.includesHoldings ? '行情' : '指数';
     if (ls.status === 'ok') {
-      stampEl.textContent = `指数 ${ls.time} 已更新`;
-      stampEl.title = `网页拉取时间：${ls.date} ${ls.time}。数据源：${ls.source}。 ${ls.delay}`;
+      stampEl.textContent = `${prefix} ${ls.time} 已更新`;
+      stampEl.title = `网页拉取时间：${ls.date} ${ls.time}。数据源：${ls.source}。${ls.delay}`;
     } else if (ls.status === 'partial') {
       stampEl.textContent = `部分拉取 ${ls.time}`;
-      stampEl.title = `网页拉取时间：${ls.date} ${ls.time}。缺少：${ls.missing.join('、')}，保留已有报价。 ${ls.delay}`;
+      stampEl.title = `网页拉取时间：${ls.date} ${ls.time}。缺少：${ls.missing.join('、')}，保留已有报价。${ls.delay}`;
     } else if (ls.status === 'loading') {
       stampEl.textContent = '行情同步中…';
       stampEl.removeAttribute('title');
     } else if (ls.status === 'cache') {
       stampEl.textContent = `离线缓存 ${ls.time}${ls.missing.length ? ' · 部分' : ''}`;
-      stampEl.title = `正在使用缓存。缓存拉取时间：${ls.date || '日期未知'} ${ls.time}。 ${ls.delay}`;
+      stampEl.title = `正在使用缓存。缓存拉取时间：${ls.date || '日期未知'} ${ls.time}。${ls.delay}`;
     } else if (ls.status === 'error') {
-      stampEl.textContent = '指数离线';
-      stampEl.title = '指数暂不可用，持仓仍使用导入快照';
+      stampEl.textContent = `${prefix}离线`;
+      stampEl.title = '行情暂不可用，持仓继续使用已有报价或导入快照';
     } else {
       stampEl.textContent = '本机账本';
     }
@@ -203,7 +219,18 @@ function renderApp() {
   const liveBtn = document.getElementById('btnLiveSync');
   if (liveBtn) {
     liveBtn.disabled = ui.liveSync.status === 'loading';
-    liveBtn.textContent = ui.liveSync.status === 'loading' ? '同步中…' : '刷新指数和汇率 ⟳';
+    liveBtn.textContent = ui.liveSync.status === 'loading'
+      ? '同步中…'
+      : (holdingsLiveActive ? '刷新行情和汇率 ⟳' : '刷新指数和汇率 ⟳');
+    liveBtn.title = holdingsLiveActive
+      ? `联网拉取本地账本 ${ledgerSymbols.length} 个标的现价、标普 500 与汇率（仅发送代码，不含股数或金额）`
+      : '只查标普 500 和汇率；持仓使用导入快照（可在「导入与账本」开启个股自动拉取）';
+  }
+  const footerQuote = document.getElementById('footerQuoteInfo');
+  if (footerQuote) {
+    footerQuote.textContent = holdingsLiveActive
+      ? '持仓与指数联网更新（仅发本地代码） · 本机账本'
+      : '持仓使用导入快照 · 指数和汇率联网更新';
   }
 
   // 检查是否超过 35 天未导入/更新（规范 5.4）
@@ -505,6 +532,10 @@ function renderOverviewTab(summary, signal, todayStr) {
             <button type="button" class="btn-link" id="btnToggleRules" style="margin-left:5px;">规则</button>
           </div>
         </div>
+        <div class="eps-meta-row">
+          <span class="num">远期 P/E 基于标普一致预期 EPS $${Number(signal.forwardEpsConsensus || 280).toFixed(1).replace(/\.0$/, '')} 推算</span>
+          <button type="button" class="btn-link" id="btnEditSpEps">季报后调整 EPS 基准</button>
+        </div>
         <div class="muted" style="font-size:12px; margin-bottom:8px;">
           指令：${escapeHtml(signal.actionRule)}
         </div>
@@ -535,7 +566,7 @@ function renderOverviewTab(summary, signal, todayStr) {
                <button type="button" class="btn-outline" id="btnUndoCycle">撤销状态</button>`
             : `<div style="display:flex; gap:8px; flex-wrap:wrap;">
                  <button type="button" class="btn-primary" id="btnCompleteCycle">标记已完成</button>
-                 ${summary.inTransitUsd > 0 ? `<button type="button" class="btn-outline" id="btnConvertAch">一键记入在途资金建仓 SPY</button>` : ''}
+                 ${summary.inTransitUsd > 0 ? `<button type="button" class="btn-outline" id="btnConvertAch">从在途资金记入成交</button>` : ''}
                </div>`
           }
         </div>
@@ -622,6 +653,11 @@ function bindOverviewEvents(summary) {
     });
   }
 
+  const editEpsBtn = document.getElementById('btnEditSpEps');
+  if (editEpsBtn) {
+    editEpsBtn.addEventListener('click', () => openEditSpEpsModal());
+  }
+
   document.querySelectorAll('[data-todo-idx]').forEach(chk => {
     chk.addEventListener('change', (e) => {
       const idx = Number(e.target.dataset.todoIdx);
@@ -696,6 +732,27 @@ function renderDetailTab(summary) {
   const dayCls = dayPct > 0 ? 'gain' : (dayPct < 0 ? 'loss' : 'muted');
   const retCls = (holding.returnPct ?? 0) >= 0 ? 'gain' : 'loss';
 
+  const extChips = [];
+  if (Number(holding.premarketPrice) > 0) {
+    const preDiffPct = holding.currentPrice > 0
+      ? ((holding.premarketPrice - holding.currentPrice) / holding.currentPrice) * 100
+      : null;
+    const preCls = preDiffPct === null ? 'muted' : (preDiffPct > 0 ? 'gain' : (preDiffPct < 0 ? 'loss' : 'muted'));
+    extChips.push(
+      `<span class="ext-hours-chip num">盘前 ${formatMoney(convertDisplay(holding.premarketPrice), ui.currency)}${preDiffPct !== null ? ` <span class="${preCls}">(${formatPct(preDiffPct, 2)})</span>` : ''}</span>`
+    );
+  }
+  if (Number(holding.postmarketPrice) > 0) {
+    const postDiffPct = holding.currentPrice > 0
+      ? ((holding.postmarketPrice - holding.currentPrice) / holding.currentPrice) * 100
+      : null;
+    const postCls = postDiffPct === null ? 'muted' : (postDiffPct > 0 ? 'gain' : (postDiffPct < 0 ? 'loss' : 'muted'));
+    extChips.push(
+      `<span class="ext-hours-chip num">盘后 ${formatMoney(convertDisplay(holding.postmarketPrice), ui.currency)}${postDiffPct !== null ? ` <span class="${postCls}">(${formatPct(postDiffPct, 2)})</span>` : ''}</span>`
+    );
+  }
+  const extHoursHtml = extChips.length > 0 ? `<div class="ext-hours-row">${extChips.join('')}</div>` : '';
+
   const buyRows = (holding.buys || []).length > 0
     ? holding.buys.map(b => `
         <tr>
@@ -764,6 +821,7 @@ function renderDetailTab(summary) {
           <div class="metric-label">${escapeHtml(holding.symbol)} · ${escapeHtml(holding.name)}</div>
           <div class="metric-hero num">${formatMoney(convertDisplay(holding.currentPrice), ui.currency)}</div>
           <div class="metric-sub num ${dayCls}">当日涨跌 ${dayPct !== null ? formatPct(dayPct, 2) : '—'}（仅详情页展示）</div>
+          ${extHoursHtml}
         </div>
         <div>
           <div class="metric-label">持仓市值 & 股数</div>
@@ -1022,6 +1080,9 @@ function renderImportTab() {
   }
 
   const targets = appState.settings?.targets || { core: 80, satellite: 10, cash: 10 };
+  const ledgerSymbols = collectLedgerSymbols(appState);
+  const gistCfg = loadGistSyncConfig();
+  const gistStatusCls = ui.gistSync.tone === 'gain' ? 'gain' : (ui.gistSync.tone === 'loss' ? 'loss' : 'muted');
 
   return `
     <section class="card">
@@ -1120,7 +1181,19 @@ function renderImportTab() {
         <button type="button" class="btn-outline" id="btnSaveTargets">保存目标比例</button>
 
         <div class="footnote-box" style="margin-top:16px;">
-          <div style="margin-bottom:8px;">账本仅保存在当前浏览器。换设备或清理浏览器前，请先导出备份。</div>
+          <label class="toggle-row" for="chkLiveHoldingsQuotes">
+            <input type="checkbox" id="chkLiveHoldingsQuotes" ${ui.liveHoldingsQuotes ? 'checked' : ''} />
+            <div>
+              <div><strong>自动拉取本地持仓个股/ETF 现价（TradingView）</strong></div>
+              <div class="muted" style="font-size:11.5px; margin-top:2px;">
+                开启后，浏览器仅把本机账本里的持仓代码${ledgerSymbols.length ? `（当前 ${ledgerSymbols.length} 个）` : '（导入账本后自动识别）'}发给 TradingView 查现价，绝不上传股数、成本或金额；关闭则仅更新标普 500 与汇率。
+              </div>
+            </div>
+          </label>
+        </div>
+
+        <div class="footnote-box" style="margin-top:14px;">
+          <div style="margin-bottom:8px;">账本保存在当前浏览器。换设备前可以导出备份，或手动使用下方的加密同步。</div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button type="button" class="btn-outline" id="btnImportBackup">导入账本 JSON</button>
             <input type="file" id="backupFile" accept=".json,application/json" hidden />
@@ -1131,6 +1204,40 @@ function renderImportTab() {
         </div>
       </section>
     </div>
+
+    <!-- 跨设备端到端加密云同步（GitHub 私有 Gist） -->
+    <section class="card">
+      <div class="card-header" style="flex-wrap:wrap;">
+        <div>
+          <h2 class="card-title">跨设备加密云同步（GitHub Secret Gist）</h2>
+          <span class="card-subtitle">手动上传加密备份。拿到 Gist 链接的人可以看到密文。浏览器只记住 Gist ID 和同步时间。</span>
+        </div>
+        <span class="num card-subtitle">${gistCfg.lastSyncedAt ? `上次同步 ${escapeHtml(gistCfg.lastSyncedAt.slice(0, 16).replace('T', ' '))}` : '尚未云端同步'}</span>
+      </div>
+
+      <div class="form-grid" style="margin-bottom:12px;">
+        <div>
+          <label class="field-label" for="gistTokenInput">GitHub Token（仅需 gist 权限）</label>
+          <input type="password" autocomplete="off" class="input-field num" id="gistTokenInput" placeholder="每次同步时输入具有 Gist 权限的 Token" />
+        </div>
+        <div>
+          <label class="field-label" for="gistPassphraseInput">加密口令（上传至少 12 个字符）</label>
+          <input type="password" autocomplete="off" class="input-field num" id="gistPassphraseInput" placeholder="每次同步时输入同一口令" />
+        </div>
+        <div>
+          <label class="field-label" for="gistIdInput">Secret Gist ID（首次上传可留空自动创建）</label>
+          <input type="text" autocomplete="off" class="input-field num" id="gistIdInput" value="${escapeHtml(gistCfg.gistId)}" placeholder="自动生成，换设备后填入此处" />
+        </div>
+      </div>
+
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button type="button" class="btn-outline" id="btnSaveGistCfg" ${ui.gistSync.busy ? 'disabled' : ''}>保存 Gist ID</button>
+        <button type="button" class="btn-primary" id="btnPushGist" ${ui.gistSync.busy ? 'disabled' : ''}>${ui.gistSync.busy ? '同步中…' : '加密上传到 Gist'}</button>
+        <button type="button" class="btn-outline" id="btnPullGist" ${ui.gistSync.busy ? 'disabled' : ''}>从 Gist 拉取并解密</button>
+        <button type="button" class="btn-outline" id="btnClearGistCfg" ${ui.gistSync.busy ? 'disabled' : ''}>清除本机同步配置</button>
+      </div>
+      <div class="sync-status-line ${gistStatusCls}" id="gistSyncStatus" role="status">${escapeHtml(ui.gistSync.status)}</div>
+    </section>
   `;
 }
 
@@ -1237,6 +1344,7 @@ function bindImportEvents() {
       saveState();
       ui.tab = 'overview';
       renderApp();
+      if (ui.liveHoldingsQuotes) runLiveSync(false);
     });
   }
 
@@ -1315,6 +1423,7 @@ function bindImportEvents() {
       saveState();
       ui.tab = 'overview';
       renderApp();
+      if (ui.liveHoldingsQuotes && kind === 'buy') runLiveSync(false);
     });
   }
 
@@ -1331,12 +1440,100 @@ function bindImportEvents() {
     });
   }
 
+  const chkLiveQuotes = document.getElementById('chkLiveHoldingsQuotes');
+  if (chkLiveQuotes) {
+    chkLiveQuotes.addEventListener('change', () => {
+      ui.liveHoldingsQuotes = chkLiveQuotes.checked;
+      savePrefs();
+      renderApp();
+      runLiveSync(false);
+    });
+  }
+
+  const readGistForm = () => {
+    const saved = loadGistSyncConfig();
+    const gistId = (document.getElementById('gistIdInput')?.value || '').trim();
+    return {
+      token: (document.getElementById('gistTokenInput')?.value || '').trim(),
+      passphrase: document.getElementById('gistPassphraseInput')?.value || '',
+      gistId,
+      lastSyncedAt: gistId === saved.gistId ? saved.lastSyncedAt : ''
+    };
+  };
+
+  document.getElementById('btnSaveGistCfg')?.addEventListener('click', () => {
+    const cfg = readGistForm();
+    saveGistSyncConfig(cfg);
+    ui.gistSync = { busy: false, status: '已在当前浏览器保存 Gist ID。', tone: 'gain' };
+    renderApp();
+  });
+
+  document.getElementById('btnClearGistCfg')?.addEventListener('click', () => {
+    if (!window.confirm('确定清除本机保存的 Gist ID 和同步时间？云端备份会保留。')) return;
+    clearGistSyncConfig();
+    ui.gistSync = { busy: false, status: '已清除本机同步配置。', tone: 'muted' };
+    renderApp();
+  });
+
+  document.getElementById('btnPushGist')?.addEventListener('click', async () => {
+    const cfg = readGistForm();
+    if (!window.confirm('将当前账本加密后上传到 GitHub Secret Gist？持有链接的人可以取得密文。')) return;
+    ui.gistSync = { busy: true, status: '正在本地加密并上传至 Secret Gist…', tone: 'muted' };
+    renderApp();
+    try {
+      const res = await pushLedgerToGist(appState, cfg);
+      const saved = { ...cfg, gistId: res.gistId, lastSyncedAt: res.updatedAt };
+      saveGistSyncConfig(saved);
+      ui.gistSync = {
+        busy: false,
+        status: res.created
+          ? '已创建 Secret Gist 并上传密文。换设备时输入此 ID、GitHub Token 和相同口令。'
+          : '账本已加密上传至 Secret Gist。',
+        tone: 'gain'
+      };
+    } catch (err) {
+      ui.gistSync = { busy: false, status: err.message || '上传失败，请检查网络与 Token 权限。', tone: 'loss' };
+    } finally {
+      renderApp();
+    }
+  });
+
+  document.getElementById('btnPullGist')?.addEventListener('click', async () => {
+    const cfg = readGistForm();
+    ui.gistSync = { busy: true, status: '正在从 Secret Gist 拉取并本地解密…', tone: 'muted' };
+    renderApp();
+    try {
+      const res = await pullLedgerFromGist(cfg);
+      const next = prepareBackup(res.plainJson);
+      if ((appState.transactions.length || appState.cashBalances.length || appState.capitalFlows.length
+          || appState.tbills.length || appState.dividends.length || Object.keys(appState.notes).length)
+          && !window.confirm('云端账本解密成功！导入会替换当前浏览器里的本地账本，确定继续？')) {
+        ui.gistSync = { busy: false, status: '已取消覆盖本地账本。', tone: 'muted' };
+        renderApp();
+        return;
+      }
+      localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(next));
+      appState = next;
+      ui.selectedSymbol = collectLedgerSymbols(next)[0] || 'MSFT';
+      ui.csvError = null;
+      ui.csvPreview = null;
+      saveGistSyncConfig({ ...cfg, lastSyncedAt: res.updatedAt });
+      ui.gistSync = { busy: false, status: '云端账本已解密并恢复到当前浏览器。', tone: 'gain' };
+      renderApp();
+      if (ui.liveHoldingsQuotes) runLiveSync(false);
+    } catch (err) {
+      ui.gistSync = { busy: false, status: err.message || '拉取或解密失败。', tone: 'loss' };
+      renderApp();
+    }
+  });
+
   const btnExport = document.getElementById('btnExportJson');
   const backupInput = document.getElementById('backupFile');
   document.getElementById('btnImportBackup')?.addEventListener('click', () => backupInput.click());
   backupInput?.addEventListener('change', async () => {
     const file = backupInput.files?.[0];
     if (!file) return;
+    let imported = false;
     try {
       const next = prepareBackup(await file.text());
       if ((appState.transactions.length || appState.cashBalances.length || appState.capitalFlows.length
@@ -1346,15 +1543,17 @@ function bindImportEvents() {
       }
       localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(next));
       appState = next;
-      ui.selectedSymbol = Object.keys(next.market.quotes)[0] || 'MSFT';
+      ui.selectedSymbol = collectLedgerSymbols(next)[0] || 'MSFT';
       ui.csvError = null;
       ui.csvPreview = null;
       ui.backupStatus = '个人账本已导入并保存在当前浏览器。';
+      imported = true;
     } catch (error) {
       ui.backupStatus = error instanceof SyntaxError ? '文件不是有效的账本 JSON。' :
         (error instanceof DOMException ? '浏览器未能保存文件，请检查本地存储后重试。' : error.message);
     } finally {
       renderApp();
+      if (imported && ui.liveHoldingsQuotes) runLiveSync(false);
     }
   });
   if (btnExport) {
@@ -1622,47 +1821,75 @@ function openCompleteCycleModal() {
 }
 
 function openConvertAchModal(summary) {
-  const achUsd = summary.inTransitUsd || 1000;
-  const curCore = appState.market?.quotes?.SPY?.price || 600;
+  const balances = (appState.cashBalances || []).filter(c => c.status === 'in_transit' && c.amountUsd > 0);
+  if (!balances.length) return;
+  const options = balances.map((balance, i) => `<option value="${i}">${escapeHtml(balance.account || '未命名账户')} · ${formatMoney(balance.amountUsd, 'USD')}</option>`).join('');
+  const core = summary.holdings.filter(holding => holding.category === 'core' && holding.quantity > 0);
+  const initialSymbol = core.length === 1 ? core[0].symbol : '';
   showModal(`
-    <h3 class="card-title" style="margin-bottom:8px;">在途资金 $${achUsd.toFixed(2)} 建仓 SPY</h3>
-    <div class="muted" style="font-size:12px; margin-bottom:12px;">按实际成交价自动换算股数写入交易记录，并将券商在途现金归零（不重复增加累计投入本金）。</div>
+    <h3 class="card-title" style="margin-bottom:8px;">从在途资金记入已成交买入</h3>
+    <div class="muted" style="font-size:12px; margin-bottom:12px;">选择真实账户，填写实际标的和成交价。只扣减该笔在途余额。</div>
     <div class="form-grid" style="margin-bottom:14px;">
       <div>
-        <label class="field-label">买入总金额 (USD)</label>
-        <input type="number" step="0.01" class="input-field num" id="achBuyAmt" value="${achUsd.toFixed(2)}" />
+        <label class="field-label" for="achAccount">资金账户</label>
+        <select class="input-field" id="achAccount">${options}</select>
       </div>
       <div>
-        <label class="field-label">SPY 成交单价 (USD)</label>
-        <input type="number" step="0.01" class="input-field num" id="achBuyPrice" value="${curCore}" />
+        <label class="field-label" for="achSymbol">实际成交标的</label>
+        <input type="text" class="input-field num" id="achSymbol" value="${escapeHtml(initialSymbol)}" />
+      </div>
+      <div>
+        <label class="field-label">买入总金额 (USD)</label>
+        <input type="number" step="0.01" class="input-field num" id="achBuyAmt" value="${Number(balances[0].amountUsd).toFixed(2)}" />
+      </div>
+      <div>
+        <label class="field-label">实际成交单价 (USD)</label>
+        <input type="number" step="0.01" class="input-field num" id="achBuyPrice" />
       </div>
     </div>
+    <div id="achStatus" role="status" class="loss"></div>
     <div style="display:flex; justify-content:flex-end; gap:8px;">
       <button type="button" class="btn-outline" id="modalCancel">取消</button>
       <button type="button" class="btn-primary" id="modalConfirmAch">确认写入持仓</button>
     </div>
   `, () => {
     document.getElementById('modalCancel').addEventListener('click', closeModal);
+    const accountInput = document.getElementById('achAccount');
+    const amountInput = document.getElementById('achBuyAmt');
+    accountInput.addEventListener('change', () => {
+      amountInput.value = Number(balances[Number(accountInput.value)].amountUsd).toFixed(2);
+    });
     document.getElementById('modalConfirmAch').addEventListener('click', () => {
-      const amt = Number(document.getElementById('achBuyAmt').value) || achUsd;
-      const price = Number(document.getElementById('achBuyPrice').value) || curCore;
-      const qty = Number((amt / price).toFixed(4));
+      const balance = balances[Number(accountInput.value)];
+      const symbol = document.getElementById('achSymbol').value.trim().toUpperCase();
+      const amt = Number(amountInput.value);
+      const price = Number(document.getElementById('achBuyPrice').value);
+      if (!appState.cashBalances.includes(balance) || !balance.account || !/^[A-Z0-9][A-Z0-9.\-]{0,11}$/.test(symbol)
+          || !Number.isFinite(amt) || amt <= 0 || amt > balance.amountUsd
+          || !Number.isFinite(price) || price <= 0) {
+        document.getElementById('achStatus').textContent = '请选择有效资金账户，核对标的、成交价及金额，并确保金额未超过该笔余额。';
+        return;
+      }
+      const qty = amt / price;
 
       appState.transactions.push({
         id: `tx-ach-core-${Date.now()}`,
         date: getTodayStr(),
-        account: 'Demo Broker',
+        account: balance.account,
         action: 'Buy',
-        symbol: 'SPY',
-        description: 'SPDR PORTFOLIO S&P 500 ETF',
+        symbol,
+        description: symbol,
         quantity: qty,
         price,
         fees: 0,
         amount: -amt,
         fxCnyAtTx: ui.fxInfo.rate
       });
-      appState.market.quotes.SPY.price = price;
-      deductCashFromBalances(amt);
+      if (!Object.hasOwn(appState.market.quotes, symbol)) {
+        appState.market.quotes[symbol] = { name: symbol, category: 'core', price };
+      }
+      balance.amountUsd = Number((balance.amountUsd - amt).toFixed(2));
+      appState.cashBalances = appState.cashBalances.filter(item => item.amountUsd > 0.005);
       if (appState.monthlyCycle?.todos?.[0]) appState.monthlyCycle.todos[0].done = true;
       recordHistoryPoint();
       saveState();
@@ -1672,31 +1899,115 @@ function openConvertAchModal(summary) {
   });
 }
 
-function openQuickQuoteModal() {
-  const q = appState.market.quotes;
+function openEditSpEpsModal() {
+  if (!appState.market) appState.market = { quotes: {}, sp500: {} };
+  if (!appState.market.sp500) appState.market.sp500 = {};
   const sp = appState.market.sp500;
+  const curSp = Number(sp.current) || 7047;
+  const high52w = Number(sp.high52w) || 7816;
+  const epsBase = Number(sp.forwardEpsConsensus) || 280;
+  const previewPe = (curSp / epsBase).toFixed(1);
+
   showModal(`
-    <h3 class="card-title" style="margin-bottom:8px;">更新最新收盘价与标普红绿灯指标</h3>
+    <h3 class="card-title" style="margin-bottom:6px;">调整标普 500 一致预期远期 EPS 基准</h3>
+    <div class="muted" style="font-size:12px; margin-bottom:12px;">
+      红绿灯远期 P/E 由「标普 500 现值 ÷ 一致预期远期 EPS」自动推算。每季度财报季结束后，可在此更新市场一致预期 EPS（如 FactSet / Yardeni 口径）。
+    </div>
     <div class="form-grid" style="margin-bottom:12px;">
       <div>
-        <label class="field-label">SPY 现价 ($)</label>
-        <input type="number" step="0.01" class="input-field num" id="qqSpy" value="${q.SPY.price}" />
+        <label class="field-label">当前标普 500 现值</label>
+        <input type="number" step="1" class="input-field num" id="epsSpCur" value="${curSp}" />
       </div>
       <div>
-        <label class="field-label">MSFT 现价 ($)</label>
-        <input type="number" step="0.01" class="input-field num" id="qqMsft" value="${q.MSFT.price}" />
-      </div>
-      <div>
-        <label class="field-label">标普500 指数现值</label>
-        <input type="number" step="1" class="input-field num" id="qqSpCur" value="${sp.current}" />
+        <label class="field-label">一致预期远期 EPS ($)</label>
+        <input type="number" step="0.5" class="input-field num" id="epsBaseInput" value="${epsBase}" />
       </div>
       <div>
         <label class="field-label">标普 52 周最高点</label>
-        <input type="number" step="1" class="input-field num" id="qqSpHigh" value="${sp.high52w}" />
+        <input type="number" step="1" class="input-field num" id="epsSpHigh" value="${high52w}" />
+      </div>
+    </div>
+    <div class="footnote-box" id="epsPreviewBox" style="margin-top:0; margin-bottom:14px;">
+      推算远期 P/E：<strong class="num">${previewPe}x</strong>
+    </div>
+    <div style="display:flex; justify-content:flex-end; gap:8px;">
+      <button type="button" class="btn-outline" id="modalCancel">取消</button>
+      <button type="button" class="btn-primary" id="modalSaveEps">保存基准并重算红绿灯</button>
+    </div>
+  `, () => {
+    const curInput = document.getElementById('epsSpCur');
+    const epsInput = document.getElementById('epsBaseInput');
+    const highInput = document.getElementById('epsSpHigh');
+    const previewBox = document.getElementById('epsPreviewBox');
+
+    const refreshPreview = () => {
+      const c = Number(curInput.value) || curSp;
+      const e = Number(epsInput.value) || epsBase;
+      const h = Number(highInput.value) || high52w;
+      const pe = e > 0 ? Number((c / e).toFixed(1)) : 0;
+      const sig = evaluateTrafficLight({ current: c, high52w: h, forwardEpsConsensus: e, forwardPe: pe });
+      previewBox.innerHTML = `推算远期 P/E：<strong class="num">${pe.toFixed(1)}x</strong> · 对应灯色：<strong>${escapeHtml(sig.badge)}</strong>`;
+    };
+    curInput.addEventListener('input', refreshPreview);
+    epsInput.addEventListener('input', refreshPreview);
+    highInput.addEventListener('input', refreshPreview);
+    refreshPreview();
+
+    document.getElementById('modalCancel').addEventListener('click', closeModal);
+    document.getElementById('modalSaveEps').addEventListener('click', () => {
+      const c = Number(curInput.value) || curSp;
+      const e = Number(epsInput.value) || epsBase;
+      const h = Number(highInput.value) || high52w;
+      if (e <= 0) return;
+      sp.current = c;
+      sp.high52w = h;
+      sp.forwardEpsConsensus = e;
+      sp.forwardPe = Number((c / e).toFixed(1));
+      saveState();
+      closeModal();
+      renderApp();
+    });
+  });
+}
+
+function openQuickQuoteModal() {
+  if (!appState.market) appState.market = { quotes: {}, sp500: {} };
+  if (!appState.market.quotes) appState.market.quotes = {};
+  if (!appState.market.sp500) appState.market.sp500 = {};
+  const q = appState.market.quotes;
+  const sp = appState.market.sp500;
+  const syms = collectLedgerSymbols(appState);
+  const epsBase = Number(sp.forwardEpsConsensus) || 280;
+  const curSp = Number(sp.current) || 7047;
+  const curHigh = Number(sp.high52w) || 7816;
+  const curPe = Number(sp.forwardPe) || Number((curSp / epsBase).toFixed(1));
+
+  const symFieldsHtml = syms.map(sym => `
+      <div>
+        <label class="field-label">${escapeHtml(sym)} 现价 ($)</label>
+        <input type="number" step="0.01" class="input-field num" data-qq-sym="${escapeHtml(sym)}" value="${Number(q[sym]?.price) || ''}" />
+      </div>
+  `).join('');
+
+  showModal(`
+    <h3 class="card-title" style="margin-bottom:8px;">更新最新收盘价与标普红绿灯指标</h3>
+    <div class="form-grid" style="margin-bottom:12px;">
+      ${symFieldsHtml}
+      <div>
+        <label class="field-label">标普500 指数现值</label>
+        <input type="number" step="1" class="input-field num" id="qqSpCur" value="${curSp}" />
+      </div>
+      <div>
+        <label class="field-label">标普 52 周最高点</label>
+        <input type="number" step="1" class="input-field num" id="qqSpHigh" value="${curHigh}" />
+      </div>
+      <div>
+        <label class="field-label">一致预期远期 EPS ($)</label>
+        <input type="number" step="0.5" class="input-field num" id="qqSpEps" value="${epsBase}" />
       </div>
       <div>
         <label class="field-label">标普远期 P/E (倍)</label>
-        <input type="number" step="0.1" class="input-field num" id="qqSpPe" value="${sp.forwardPe}" />
+        <input type="number" step="0.1" class="input-field num" id="qqSpPe" value="${curPe}" />
       </div>
     </div>
     <div style="display:flex; justify-content:flex-end; gap:8px;">
@@ -1704,13 +2015,34 @@ function openQuickQuoteModal() {
       <button type="button" class="btn-primary" id="modalSaveQuote">更新并重算灯色</button>
     </div>
   `, () => {
+    const spCurEl = document.getElementById('qqSpCur');
+    const spEpsEl = document.getElementById('qqSpEps');
+    const spPeEl = document.getElementById('qqSpPe');
+    const syncPe = () => {
+      const c = Number(spCurEl.value);
+      const e = Number(spEpsEl.value);
+      if (c > 0 && e > 0) spPeEl.value = (c / e).toFixed(1);
+    };
+    spCurEl.addEventListener('input', syncPe);
+    spEpsEl.addEventListener('input', syncPe);
+
     document.getElementById('modalCancel').addEventListener('click', closeModal);
     document.getElementById('modalSaveQuote').addEventListener('click', () => {
-      q.SPY.price = Number(document.getElementById('qqSpy').value) || q.SPY.price;
-      q.MSFT.price = Number(document.getElementById('qqMsft').value) || q.MSFT.price;
-      sp.current = Number(document.getElementById('qqSpCur').value) || sp.current;
+      document.querySelectorAll('[data-qq-sym]').forEach(input => {
+        const sym = input.dataset.qqSym;
+        const val = Number(input.value);
+        if (val > 0) {
+          if (!q[sym]) {
+            q[sym] = { name: sym, category: sym === 'SPY' ? 'core' : (sym === 'BIL' ? 'cash' : 'satellite') };
+          }
+          q[sym].price = val;
+        }
+      });
+      sp.current = Number(spCurEl.value) || sp.current;
       sp.high52w = Number(document.getElementById('qqSpHigh').value) || sp.high52w;
-      sp.forwardPe = Number(document.getElementById('qqSpPe').value) || sp.forwardPe;
+      const newEps = Number(spEpsEl.value);
+      if (newEps > 0) sp.forwardEpsConsensus = newEps;
+      sp.forwardPe = Number(spPeEl.value) || (sp.current && sp.forwardEpsConsensus ? Number((sp.current / sp.forwardEpsConsensus).toFixed(1)) : sp.forwardPe);
       appState.market.asOf = getTodayStr();
       recordHistoryPoint();
       saveState();
@@ -1832,8 +2164,13 @@ async function bootstrap() {
 let liveSyncInFlight = false;
 async function runLiveSync(forceFx) {
   if (liveSyncInFlight || !appState) return;
+  if (!forceFx && document.activeElement?.matches('#gistTokenInput, #gistPassphraseInput, #gistIdInput')) return;
   liveSyncInFlight = true;
-  ui.liveSync = { ...ui.liveSync, status: 'loading' };
+  const ledgerAtStart = appState;
+  const includeHoldings = ui.liveHoldingsQuotes;
+  let retryWithCurrentState = false;
+  const targetSymbols = ui.liveHoldingsQuotes ? collectLedgerSymbols(appState) : [];
+  ui.liveSync = { ...ui.liveSync, status: 'loading', includesHoldings: targetSymbols.length > 0 };
   renderApp();
 
   try {
@@ -1841,11 +2178,17 @@ async function runLiveSync(forceFx) {
     const [fxData, live] = await Promise.all([
       fetchDailyUsdCny(appState.market?.fxUsdCnyFallback || 7.20, forceFx,
         appState.market?.fxAsOf || appState.market?.asOf || initialMarket?.fxAsOf || initialMarket?.asOf),
-      fetchLiveUsMarketData([])
+      fetchLiveUsMarketData(targetSymbols)
     ]);
+    if (ledgerAtStart !== appState || includeHoldings !== ui.liveHoldingsQuotes) {
+      retryWithCurrentState = true;
+      return;
+    }
     ui.fxInfo = fxData;
     if (live.sp500 || Object.keys(live.quotes || {}).length) {
-      applyLiveMarketToState(appState, { ...live, ok: false });
+      const changed = applyLiveMarketToState(appState, { ...live, ok: live.ok && targetSymbols.length > 0 });
+      if (live.ok && targetSymbols.length > 0) recordHistoryPoint();
+      if (changed) saveState();
       let status = 'ok';
       if (live.fromCache) status = 'cache';
       else if (live.partial) status = 'partial';
@@ -1855,16 +2198,18 @@ async function runLiveSync(forceFx) {
         date: live.syncedDate || '',
         source: live.source || 'TradingView',
         missing: live.missing || [],
-        delay: live.delayLabel || '报价延迟未知'
+        delay: live.delayLabel || '报价延迟未知',
+        includesHoldings: targetSymbols.length > 0
       };
     } else {
-      ui.liveSync = { status: 'error' };
+      ui.liveSync = { status: 'error', includesHoldings: targetSymbols.length > 0 };
     }
   } catch (_) {
-    ui.liveSync = { status: 'error' };
+    ui.liveSync = { status: 'error', includesHoldings: targetSymbols.length > 0 };
   } finally {
     liveSyncInFlight = false;
     renderApp();
+    if (retryWithCurrentState) runLiveSync(false);
   }
 }
 

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="referrer" content="no-referrer" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.frankfurter.dev https://api.frankfurter.app https://scanner.tradingview.com; form-action 'none'; object-src 'none'; base-uri 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.frankfurter.dev https://api.frankfurter.app https://scanner.tradingview.com https://api.github.com; form-action 'none'; object-src 'none'; base-uri 'none'" />
   <title>长线手记 · 个人美股定投与资产配置工作台</title>
   <meta name="description" content="个人长期美股定投记录、标普五色红绿灯纪律与跨账户资产配置手记。" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231D4739'/%3E%3Cpath d='M7 22l6-7 5 4 7-9' fill='none' stroke='%23FAF8F3' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
@@ -55,7 +55,7 @@
 
     <!-- 页脚：汇率与口径说明 -->
     <footer class="footer">
-      <span>持仓使用导入快照 · 指数和汇率联网更新</span>
+      <span id="footerQuoteInfo">持仓使用导入快照 · 指数和汇率联网更新</span>
       <span class="num" id="footerFxInfo">汇率 7.2000 · 示例基准</span>
     </footer>
   </div>

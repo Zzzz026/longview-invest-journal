@@ -1,4 +1,6 @@
 /* 行情、交易所延迟标签及日汇率缓存。 */
+import { deriveHoldings } from './finance.js';
+
 const FX_CACHE_KEY = 'longview_fx_cache_v1';
 const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
 const TV_SCAN_URL = 'https://scanner.tradingview.com/america/scan';
@@ -70,13 +72,23 @@ function describeDelay(items) {
   const longest = Math.max(0, ...delays);
   const known = modes.every((mode, index) => mode === 'streaming' || delays[index] > 0);
   if (longest) {
-    const label = '数据源标注延迟 ' + Math.ceil(longest / 60) + ' 分钟';
+    const label = '本轮最长标注延迟 ' + Math.ceil(longest / 60) + ' 分钟';
     return known ? label : label + '（部分标的延迟未知）';
   }
   return known && modes.length ? '数据源标注实时' : '报价延迟未知';
 }
 
-export async function fetchLiveUsMarketData(symbols = ['MSFT', 'SPY', 'BIL']) {
+export function collectLedgerSymbols(appState) {
+  if (!appState || typeof appState !== 'object') return [];
+  const owned = deriveHoldings(appState).filter(holding => holding.quantity > 1e-8);
+  return [...new Set(owned.map(holding => holding.symbol)
+    .map(value => String(value || '').trim().toUpperCase())
+    .filter(value => /^[A-Z0-9][A-Z0-9.\-]{0,11}$/.test(value)
+      && !/^[0-9A-Z]{9}$/.test(value) && value !== 'CASH' && value !== 'USD'))]
+    .sort();
+}
+
+export async function fetchLiveUsMarketData(symbols = []) {
   const requested = [...new Set(symbols
     .map(value => String(value || '').trim().toUpperCase())
     .filter(value => value && !/^[0-9A-Z]{9}$/.test(value) && value !== 'CASH' && value !== 'USD'))];
@@ -183,8 +195,8 @@ export function applyLiveMarketToState(appState, liveData) {
     if (q.high52w) existing.high52w = q.high52w;
     if (q.low52w) existing.low52w = q.low52w;
     if (q.peTtm) existing.peTtm = q.peTtm;
-    if (q.premarketPrice) existing.premarketPrice = q.premarketPrice;
-    if (q.postmarketPrice) existing.postmarketPrice = q.postmarketPrice;
+    if (Object.hasOwn(q, 'premarketPrice')) existing.premarketPrice = q.premarketPrice;
+    if (Object.hasOwn(q, 'postmarketPrice')) existing.postmarketPrice = q.postmarketPrice;
     appState.market.quotes[sym] = existing;
     changed = true;
   }

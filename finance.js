@@ -194,6 +194,8 @@ export function deriveHoldings(state) {
       category: q.category || 'satellite',
       currentPrice,
       dayChangePct: q.dayChangePct ?? null,
+      premarketPrice: q.premarketPrice ?? null,
+      postmarketPrice: q.postmarketPrice ?? null,
       marketValueUsd,
       unrealizedUsd,
       returnPct,
@@ -378,7 +380,8 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
 export function evaluateTrafficLight(sp500) {
   const cur = Number(sp500?.current) || 7047;
   const high = Number(sp500?.high52w) || 7816;
-  const fpe = Number(sp500?.forwardPe) || 21.0;
+  const epsConsensus = Number(sp500?.forwardEpsConsensus) || 280;
+  const fpe = Number(sp500?.forwardPe) || Number((cur / epsConsensus).toFixed(1));
   const drawdownPct = high > 0 ? ((cur - high) / high) * 100 : 0;
 
   if (drawdownPct <= -20) {
@@ -388,6 +391,7 @@ export function evaluateTrafficLight(sp500) {
       dotColor: '#7C3AED',
       drawdownPct,
       forwardPe: fpe,
+      forwardEpsConsensus: epsConsensus,
       actionRule: '当月工资 100% 买核心指数 ETF ＋ 美债池 Direct T-Bills 分批全部打光重仓抄底'
     };
   }
@@ -398,6 +402,7 @@ export function evaluateTrafficLight(sp500) {
       dotColor: '#2563EB',
       drawdownPct,
       forwardPe: fpe,
+      forwardEpsConsensus: epsConsensus,
       actionRule: '当月工资 100% 买核心指数 ETF ＋ 分批动用美债池提至 1.5x–2x（起步美债池 $0 时正常买工资）'
     };
   }
@@ -408,6 +413,7 @@ export function evaluateTrafficLight(sp500) {
       dotColor: '#DC2626',
       drawdownPct,
       forwardPe: fpe,
+      forwardEpsConsensus: epsConsensus,
       actionRule: '新钱暂停买核心指数 ETF（100% 进短债池）；存量 SPY 适度止盈 5%–10%锁入 Direct T-Bills'
     };
   }
@@ -418,6 +424,7 @@ export function evaluateTrafficLight(sp500) {
       dotColor: '#D97706',
       drawdownPct,
       forwardPe: fpe,
+      forwardEpsConsensus: epsConsensus,
       actionRule: '存量一股不卖；当月新增定投金 50% 买核心指数 ETF ＋ 50% 转入短债池攒弹药'
     };
   }
@@ -429,8 +436,9 @@ export function evaluateTrafficLight(sp500) {
     dotColor: nearBlue ? '#0D9488' : '#15803D',
     drawdownPct,
     forwardPe: fpe,
+    forwardEpsConsensus: epsConsensus,
     actionRule: nearBlue
-      ? '回撤紧贴 −10% 门槛：回撤接近 −10% 门槛：按月度计划正常定投核心指数 ETF'
+      ? '回撤紧贴 −10% 门槛：按月度计划正常定投核心指数 ETF，留意蓝灯加仓窗口'
       : '按月度定投日机械买入核心指数 ETF，保持纪律不择时'
   };
 }
