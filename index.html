@@ -9,7 +9,7 @@
   <meta name="description" content="个人长期美股定投记录、标普五色红绿灯纪律与跨账户资产配置手记。" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231D4739'/%3E%3Cpath d='M7 22l6-7 5 4 7-9' fill='none' stroke='%23FAF8F3' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./tokens.css" />
-  <link rel="stylesheet" href="./main.css" />
+  <link rel="stylesheet" href="./main.css?v=20261212-signal" />
 </head>
 <body>
   <div class="app-shell">
@@ -37,6 +37,10 @@
     <div id="privacyCover" hidden><strong>已遮挡本页内容</strong><p>点击右上角「显示」返回</p></div>
     <div id="workspace">
     <div class="toolbar"><span id="syncStamp" class="sync-stamp num"></span><button type="button" class="btn-link" id="btnLiveSync">刷新指数和汇率 ⟳</button></div>
+    <div class="notice-strip" id="indexNotice" hidden>
+      <span role="status" id="indexMessage"></span>
+      <button type="button" class="btn-link" id="dismissIndex" aria-label="关闭五色提醒">知道了</button>
+    </div>
     <div id="saveNotice" class="notice-strip hidden" role="alert"></div>
     <!-- 超过 35 天未导入 CSV 自动提示条 -->
     <div id="staleNotice" class="notice-strip hidden" role="status"></div>
@@ -55,6 +59,6 @@
   <!-- 模态弹窗宿主 -->
   <div id="modalHost" class="hidden"></div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=20261212-signal"></script>
 </body>
 </html>

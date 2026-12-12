@@ -365,19 +365,81 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
  * 标普 500 不对称五色红绿灯判定引擎
  * 往下看距 52 周高点跌幅 (-10% / -20%)；往上看远期 P/E (24x / 26x)
  */
-export function evaluateTrafficLight(sp500, rules = {}) {
+// 标普估值只使用公开指数点数和报告倍数。报告未公布精确 EPS，反推值仅用于估算。
+// https://advantage.factset.com/hubfs/Website/Resources%20Section/Research%20Desk/Earnings%20Insight/EarningsInsight_121126.pdf (p.15)
+const REPORT = { date: '2026-12-11', close: 7046.57, multiple: 16.6 };
+const DAY = 86400000;
+
+export function signalBasis(sp, today) {
+  const manual = Number(sp.forwardEpsConsensus);
+  const hasManual = Number.isFinite(manual) && manual > 0;
+  const date = hasManual ? sp.epsDate : REPORT.date;
+  const age = (Date.parse(today) - Date.parse(date)) / DAY;
+  const valid = hasManual ? (!date || (age >= 0 && age <= 90)) : age >= 0 && age <= 14;
+  return {
+    manual: hasManual, date, valid,
+    eps: valid ? (hasManual ? manual : REPORT.close / REPORT.multiple) : null
+  };
+}
+
+export function signalRules(r = {}) {
+  const { dip = 10, deep = 20, warm = 24, hot = 26 } = r;
+  if (![dip,deep,warm,hot].every(Number.isFinite) || !(dip > 0 && dip < deep && deep <= 100 && warm > 0 && warm < hot)) return null;
+  return { dip, deep, warm, hot };
+}
+
+export function evaluateTrafficLight(sp500, rules) {
   const cur = Number(sp500?.current);
   const high = Number(sp500?.high52w);
   const eps = Number(sp500?.forwardEpsConsensus);
   const pe = eps > 0 ? cur / eps : Number(sp500?.forwardPe);
-  if (!(cur > 0 && high >= cur && pe > 0 && Number.isFinite(pe))) return null;
+  const limits = signalRules(rules);
+  if (!limits || !Number.isFinite(high) || !(cur > 0 && high >= cur)) return null;
+  const { dip, deep, warm, hot } = limits;
   const drawdownPct = (cur / high - 1) * 100;
-  const { dip = 10, deep = 20, warm = 24, hot = 26 } = rules;
+  const priced = pe > 0 && Number.isFinite(pe);
+  // 深度回撤优先，不依赖盈利预测。跨线用原始数值，避免显示四舍五入提前变灯。
   const [code, badge, dotColor, actionRule] =
     drawdownPct <= -deep + 1e-9 ? ['purple', '紫灯', '#7C3AED', '深度回撤，复核分批投入计划'] :
     drawdownPct <= -dip + 1e-9 ? ['blue', '蓝灯', '#2563EB', '回撤达到阈值，查看备用资金计划'] :
+    !priced ? [] :
     pe > hot ? ['red', '红灯', '#DC2626', '暂停新增核心投入，复核防守配置'] :
     pe >= warm ? ['yellow', '黄灯', '#D97706', '新增资金按计划分流至核心与防守'] :
     ['green', '绿灯', '#15803D', '按本月计划执行'];
-  return { code, badge, dotColor, actionRule, drawdownPct, forwardPe: pe };
+  return code ? { code, badge, dotColor, actionRule, drawdownPct, forwardPe: priced ? pe : null } : null;
+}
+
+export function indexSignal(sp, rules, today) {
+  const basis = signalBasis(sp, today);
+  const limits = signalRules(rules);
+  const current = Number(sp.current);
+  const high = Number(sp.high52w);
+  const valid = Number.isFinite(high) && high >= current && current > 0;
+  const pe = valid && basis.valid ? current / basis.eps : null;
+  const drawdown = valid ? (current / high - 1) * 100 : null;
+  // 不复用旧报价下计算出来的 PE。
+  const at = level => evaluateTrafficLight({
+    current: level, high52w: Math.max(high, level), forwardEpsConsensus: basis.eps
+  }, rules);
+  const signal = valid ? at(current) : null;
+  const edges = [];
+  if (signal) {
+    const { dip, deep, warm, hot } = limits;
+    const lines = [high * (1 - deep / 100), high * (1 - dip / 100)];
+    if (basis.valid) lines.push(warm * basis.eps, hot * basis.eps);
+    for (const level of new Set(lines)) {
+      if (!(level > 0)) continue;
+      const below = at(level * (1 - 1e-8));
+      const above = at(level * (1 + 1e-8));
+      if (!below || !above || below.code === above.code) continue;
+      const up = current < level || (Math.abs(current-level) < 1e-8 && signal.code === below.code);
+      const from = up ? below : above;
+      const to = up ? above : below;
+      if (from.code !== signal.code) continue;
+      const gap = Math.abs(current - level);
+      edges.push({ up, level, gap, pct: gap/current*100, to, inclusive: at(level)?.code === to.code });
+    }
+    edges.sort((a,b)=>a.gap-b.gap);
+  }
+  return { current, high, valid, signal, basis, pe, drawdown, edges, limits };
 }

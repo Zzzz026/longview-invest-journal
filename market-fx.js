@@ -1,5 +1,5 @@
 /* 行情、交易所延迟标签及日汇率缓存。 */
-import { deriveHoldings } from './finance.js';
+import { deriveHoldings } from './finance.js?v=20261212-signal';
 
 const FX_CACHE_KEY = 'longview_fx_cache_v1';
 const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
@@ -88,6 +88,39 @@ export function collectLedgerSymbols(appState) {
     .sort();
 }
 
+const indexRequest = {
+  symbols: { tickers: ['SP:SPX'] },
+  columns: ['name', 'close', 'change', 'price_52_week_high', 'price_52_week_low', 'update_mode', 'update_time']
+};
+
+function parseIndex(rows) {
+  const row = rows?.find(item=>item?.s === 'SP:SPX')?.d;
+  const current = Number(row?.[1]);
+  const high52w = Number(row?.[3]);
+  if (!Number.isFinite(current) || current <= 0 || !Number.isFinite(high52w) || high52w < current) return null;
+  return {
+    current, high52w, low52w: Number(row[4]) || null, updateMode: row[5] || '',
+    dayChangePct: row[2] == null ? null : Number(row[2]),
+    quotedAt: Number(row[6]) * 1000 || null
+  };
+}
+
+// 分钟轮询仅请求公共指数，不触碰持仓和汇率缓存。
+export async function fetchPublicIndex() {
+  const controller = new AbortController();
+  const timer = setTimeout(()=>controller.abort(), 6000);
+  try {
+    const res = await fetch(TV_SCAN_URL, {
+      method: 'POST', body: JSON.stringify(indexRequest), signal: controller.signal
+    });
+    return res.ok ? parseIndex((await res.json()).data) : null;
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchLiveUsMarketData(symbols = []) {
   const requested = [...new Set(symbols
     .map(value => String(value || '').trim().toUpperCase())
@@ -117,10 +150,7 @@ export async function fetchLiveUsMarketData(symbols = []) {
         'price_earnings_ttm', 'premarket_close', 'postmarket_close', 'update_mode'],
       sort: { sortBy: 'market_cap_basic', sortOrder: 'desc' }
     }) : Promise.resolve([]),
-    scan({
-      symbols: { tickers: ['SP:SPX'] },
-      columns: ['name', 'close', 'change', 'price_52_week_high', 'price_52_week_low', 'update_mode']
-    })
+    scan(indexRequest)
   ]);
   clearTimeout(timer);
 
@@ -138,12 +168,7 @@ export async function fetchLiveUsMarketData(symbols = []) {
     };
   }
 
-  const row = index.value?.find(item => item?.s === 'SP:SPX')?.d;
-  const level = Number(row?.[1]);
-  const sp500 = Number.isFinite(level) && level > 0 ? {
-    current: level, dayChangePct: row[2] == null ? null : Number(row[2]),
-    high52w: Number(row[3]) || null, low52w: Number(row[4]) || null, updateMode: row[5] || ''
-  } : null;
+  const sp500 = parseIndex(index.value);
 
   if (!Object.keys(quotes).length && !sp500) {
     const previousIndex = Number(cached?.sp500?.current) > 0 ? cached.sp500 : null;
@@ -212,7 +237,12 @@ export function applyLiveMarketToState(appState, liveData) {
 
   if (liveData.sp500 && !((liveData.fromCache || liveData.missing?.includes('标普 500')) && appState.market.sp500?.current > 0)) {
     const sp = appState.market.sp500 || {};
-    sp.current = liveData.sp500.current;
+    const incoming = liveData.sp500;
+    if (incoming.quotedAt && sp.quotedAt && incoming.quotedAt < sp.quotedAt) return changed;
+    sp.quotedAt = incoming.quotedAt || null;
+    sp.updateMode = incoming.updateMode || '';
+    sp.indexSource = 'TradingView';
+    sp.current = incoming.current;
     if (liveData.sp500.high52w) sp.high52w = liveData.sp500.high52w;
     sp.dayChangePct = liveData.sp500.dayChangePct;
     // 基于一致预期远期 EPS 基准动态推算实时远期 P/E
@@ -222,7 +252,7 @@ export function applyLiveMarketToState(appState, liveData) {
     }
     else delete sp.forwardPe;
     sp.indexDate = liveData.syncedDate || '';
-    sp.cached = !!liveData.fromCache || liveData.missing?.includes('标普 500');
+    sp.cached = Boolean(liveData.fromCache || liveData.missing?.includes('标普 500'));
     appState.market.sp500 = sp;
     changed = true;
   }

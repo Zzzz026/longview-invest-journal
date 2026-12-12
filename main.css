@@ -902,3 +902,23 @@ details.card > summary {font-size:15px}
   input[type=date] {appearance:none;display:block}
   .notice-strip {flex-wrap:wrap}
 }
+
+/* 公共指数与本机五色提醒 */
+#indexNotice {position:sticky;top:6px;z-index:8}
+#indexNotice button {flex-shrink:0}
+#indexCard .split {flex-wrap:wrap}
+.light-result {display:inline-flex;align-items:center;font-size:16px}
+.light-result .signal-dot {width:10px;height:10px;margin-right:8px}
+.index-grid {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:16px 0}
+.index-grid .metric-mid {font-size:19px}
+.light-edge {display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 10px;padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:var(--surface-muted)}
+.light-edge.approaching {background:var(--warn-bg);border-color:var(--warn);color:var(--warn)}
+.discipline {margin:12px 0 6px}
+.light-tools {padding-top:12px;margin-top:12px;border-top:1px solid var(--border)}
+.light-info h3 {margin:18px 0 10px}
+.light-info p {line-height:1.7}
+@media(max-width:600px) {
+  .index-grid {grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .index-grid .metric-mid {font-size:17px}
+  .light-tools button {min-height:36px}
+}

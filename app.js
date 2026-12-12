@@ -8,16 +8,17 @@ import {
   formatPct,
   formatQty,
   computePortfolioSummary,
-  evaluateTrafficLight
-} from './finance.js';
+  indexSignal
+} from './finance.js?v=20261212-signal';
 import { parseSchwabCsvPreview } from './csv-parser.js';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
   fetchDailyUsdCny,
   fetchLiveUsMarketData,
+  fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js';
+} from './market-fx.js?v=20261212-signal';
 import {
   loadGistSyncConfig,
   saveGistSyncConfig,
@@ -75,6 +76,7 @@ function savePrefs() {
       currency: ui.currency,
       mode: ui.mode,
       accent: ui.accent,
+      nearPct: watch.near, desktopLights: watch.desktop,
       allowHoldingSymbolRequests: ui.liveHoldingsQuotes
     }));
   } catch (_) { notice('偏好未保存，请检查浏览器存储权限。'); }
@@ -193,7 +195,7 @@ function renderApp(reason) {
   if (!appState) return;
   const todayStr = getTodayStr();
   const summary = computePortfolioSummary(appState, ui.fxInfo.rate, todayStr);
-  const signal = evaluateTrafficLight(appState.market?.sp500, appState.settings.rules);
+
 
   // 顶部栏状态同步
   document.querySelectorAll('.nav-tab').forEach(btn => {
@@ -285,7 +287,7 @@ function renderApp(reason) {
     return;
   }
   if (ui.tab === 'overview') {
-    main.innerHTML = renderOverviewTab(summary, signal, todayStr);
+    main.innerHTML = renderOverviewTab(summary, todayStr);
     bindOverviewEvents(summary);
   } else if (ui.tab === 'detail') {
     main.innerHTML = renderDetailTab(summary);
@@ -358,7 +360,7 @@ function overviewHoldings(summary, details = false) {
   }).join('');
 }
 
-function renderOverviewTab(s, signal, today) {
+function renderOverviewTab(s, today) {
   const cny = ui.currency === 'CNY';
   const invested = cny ? s.investedCnyHistorical : s.investedUsd;
   const profit = cny ? s.totalReturnCny : s.totalReturnUsd;
@@ -371,8 +373,6 @@ function renderOverviewTab(s, signal, today) {
   const goal = Number(appState.settings.goalUsd);
   const total = s.totalValueUsd;
   const period = cycle.completed ? '已完成' : days < 0 ? `已过计划日 ${-days} 天` : days ? `还有 ${days} 天` : '今天';
-  const sp = appState.market.sp500 || {};
-  const r = appState.settings.rules || {};
   const welcome = !total && !appState.transactions.length && !appState.capitalFlows.length;
   const hero = `${lastEntry ? '<div class="split">已记入本页账本<button class="btn-link" data-undo>撤销刚才的记录</button></div>' : ''}<section class="card hero">
     <div class="hero-grid">
@@ -403,9 +403,6 @@ function renderOverviewTab(s, signal, today) {
   </section>`;
   const plan = `<section class="card-accent">${heading('本月定投',nav('settings','设置计划'))}
     ${cycle.plannedUsd ? `<div class="split"><strong class="metric-mid">${money(cycle.plannedUsd)}</strong><span>${esc(cycle.dueDate)} · ${period}</span></div>` : '<p>尚未设置月度金额</p>'}
-    <div class="signal-banner">${signal ? `<strong><i class="signal-dot" style="background:${signal.dotColor}"></i>${signal.badge}</strong><span>回撤 ${formatPct(signal.drawdownPct)} · 远期 PE ${signal.forwardPe.toFixed(1)}</span><small>${signal.actionRule} · ${sp.cached ? '缓存' : '指数'} ${esc(sp.indexDate || '日期未知')}</small>` : '<span>估值信号待补充数据</span>'}
-      <button class="btn-link" id="btnEditSpEps">更新指标</button></div>
-    <details><summary>五色规则</summary><p>优先看回撤。达到 ${Number(r.deep ?? 20)}% 为紫灯，达到 ${Number(r.dip ?? 10)}% 为蓝灯。其余按远期 PE 判断，高于 ${Number(r.hot ?? 26)} 为红灯，达到 ${Number(r.warm ?? 24)} 为黄灯，否则为绿灯。</p></details>
     ${cycle.todos.map((t,i)=>`<label class="todo-item"><input type="checkbox" data-todo-idx="${i}" ${t.done?'checked':''}>${esc(t.text)}</label>`).join('')}
     <div class="actions">${cycle.plannedUsd ? `<button class="btn-outline" id="${cycle.completed?'btnUndoCycle':'btnCompleteCycle'}">${cycle.completed?'撤销完成':'标记已完成'}</button>` : ''}
     ${s.inTransitUsd > 0 ? '<button class="btn-outline" id="btnConvertAch">在途转成交</button>' : ''}</div>
@@ -420,7 +417,188 @@ function renderOverviewTab(s, signal, today) {
     </details>`,
     recent: `<section class="card">${heading('最近记录',nav('review','月度复盘 →'))}${timeline().slice(0,3).map(eventRow).join('') || '<span class="muted">记账后自动生成记录</span>'}</section>`
   };
-  return hero + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
+  return hero + '<section class="card" id="indexCard">' + renderSignalCard() + '</section>' + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
+}
+
+// 五色卡只保存公开指数的变灯记录。提醒和通知偏好仅作用于本浏览器。
+const WATCH_KEY = 'longview_index_watch_v1';
+const watch = { live: false, near: 0.5, desktop: false, open: false, loading: false, hint: '' };
+const timeLabel = ms => Number.isFinite(ms) && ms > 0 && ms < 8640000000000000
+  ? new Date(ms).toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '时间未知';
+const points = x => Number.isFinite(x) ? x.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}) : '—';
+const enabledDesktop = () => 'Notification' in window && Notification.permission === 'granted' && watch.desktop;
+
+function loadWatch() {
+  try {
+    const config = JSON.parse(localStorage.getItem(STORAGE_PREFS_KEY) || '{}');
+    if ([0,0.25,0.5,1,2].includes(config.nearPct)) watch.near = config.nearPct;
+    watch.desktop = config.desktopLights === true;
+  } catch (_) {}
+}
+
+function readChanges() {
+  try {
+    if (watch.unsaved && watch.memory) return watch.memory;
+    const saved = JSON.parse(localStorage.getItem(WATCH_KEY));
+    if (Array.isArray(saved?.rows)) return saved;
+  } catch (_) {}
+  return watch.memory || {rows:[]};
+}
+
+function watchData() {
+  const sp = appState.market.sp500;
+  const model = indexSignal(sp, appState.settings.rules, getTodayStr());
+  const delay = Number(/^delayed_streaming_(\d+)$/.exec(sp.updateMode)?.[1]) || 0;
+  const age = Date.now() - Number(sp.quotedAt);
+  const fresh = watch.live && sp.indexSource === 'TradingView' && !sp.cached && !!sp.quotedAt &&
+    age >= -60000 && age <= (delay + 1800)*1000;
+  const near = watch.near > 0 && model.edges[0]?.pct <= watch.near;
+  return { ...model, delay, fresh, near, sp };
+}
+
+function notifyLight(message) {
+  const notice = get('indexNotice');
+  notice.hidden = false;
+  get('indexMessage').textContent = message;
+  if (enabledDesktop() && !get('workspace').hidden) {
+    try {
+      new Notification('长线手记 · 标普 500', { body:message, tag:'longview-index' });
+    } catch (_) {
+      watch.desktop = false;
+      watch.hint = '此浏览器不支持桌面通知，已保留站内提醒。';
+      savePrefs();
+    }
+  }
+}
+
+function clearWatch() {
+  watch.live = false;
+  watch.memory = null;
+  get('indexNotice').hidden = true;
+  try { localStorage.removeItem(WATCH_KEY); } catch (_) {}
+}
+
+function trackLight() {
+  const { sp, signal, current, drawdown, pe, edges, near, fresh, limits, basis } = watchData();
+  const banner = get('indexNotice');
+  if (!fresh || !signal || (!near && banner.dataset.kind === 'near')) banner.hidden = true;
+  if (!signal || !fresh || document.visibilityState !== 'visible' || blocked) return;
+  const state = readChanges();
+  // 改规则、手填基准后重新建立对照，避免把参数修改当成行情异动。
+  const ruleKey = JSON.stringify([limits,basis.manual,basis.date,basis.eps]);
+  const prior = state.ruleKey === ruleKey ? state.last : null;
+  if (prior && prior.time > sp.quotedAt) return;
+  const changed = prior && prior.code !== signal.code;
+  const nearCode = near ? edges[0].to.code : '';
+  const last = {code:signal.code,badge:signal.badge,time:sp.quotedAt,nearCode};
+  if (prior && prior.time === last.time && !changed && prior.nearCode === nearCode) return;
+  let message = '';
+  if (changed) {
+    const reason = ['blue','purple'].includes(signal.code) || ['blue','purple'].includes(prior.code)
+      ? '回撤 '+formatPct(drawdown,2,false) : '远期 PE '+points(pe)+'×';
+    message = `${prior.badge} → ${signal.badge} · ${points(current)} 点 · ${reason}`;
+    state.rows.unshift({ time:sp.quotedAt, from:prior.badge, to:signal.badge, current, reason });
+    state.rows = state.rows.slice(0,60);
+  } else if (near && prior?.nearCode !== nearCode && (prior || !state.last)) {
+    message = `${signal.badge} · 距${edges[0].to.badge}线 ${points(edges[0].gap)} 点（${formatPct(edges[0].pct,2,false)}）`;
+  }
+  const next = {last,ruleKey,rows:state.rows};
+  watch.memory = next;
+  try { localStorage.setItem(WATCH_KEY,JSON.stringify(next)); watch.unsaved = false; }
+  catch (_) { watch.unsaved = true; watch.hint = '提醒记录仅保留在当前页面。'; }
+  if (message) {
+    banner.dataset.kind = changed ? 'change' : 'near';
+    notifyLight(timeLabel(sp.quotedAt) + ' · ' + message);
+  } else if (!prior) banner.hidden = true;
+}
+
+function renderSignalCard() {
+  const {sp, current, high, valid, signal, drawdown, pe, basis, limits, edges, delay, near, fresh} = watchData();
+  const source = sp.indexSource === 'manual' ? '手动录入' :
+    !valid ? '等待有效报价' : !watch.live || sp.cached ? '本机快照' :
+    !fresh ? '最近报价 · 暂停提醒' : 'TradingView';
+  const mode = delay ? '标注延迟 '+Math.ceil(delay/60)+' 分钟' :
+    sp.updateMode === 'streaming' ? '数据源标注实时' : '延迟未知';
+  const result = signal ? `<strong class="light-result"><i class="signal-dot" style="background:${signal.dotColor}"></i>${signal.badge}</strong>` :
+    !limits ? '请核对规则' : !valid ? '待更新指数' : '待补远期 EPS';
+  const reason = !valid ? '没有有效点位或高点，暂不判灯。' :
+    !basis.valid ? '估值基准已过期，暂只判断蓝灯和紫灯。请更新指标。' :
+    basis.manual ? '本机手填 EPS · '+esc(basis.date || '日期未记录') : 'FactSet 周报估算 · '+basis.date;
+  const edge = edges[0];
+  const records = readChanges().rows;
+  const boundary = edge ? `<div class="light-edge ${near?'approaching':''}">
+    <span>${near?'临近':''}${edge.to.badge}线 · ${edge.up ? '上行' : '下行'}至 ${points(edge.level)}</span>
+    <strong>相距 ${points(edge.gap)} 点 · ${formatPct(edge.pct,2,false)}</strong>
+  </div>` : '';
+  return `<div class="split">
+    <h2 class="card-title">标普 500 · 五色信号</h2>${result}
+  </div>
+  <div class="index-grid">
+    ${metric('指数点位',valid ? points(current) : '—')}
+    ${metric('52 周高点',valid ? points(high) : '—')}
+    ${metric('距高点回撤',formatPct(drawdown,2,false))}
+    ${metric('估算远期 PE',pe ? points(pe)+'×' : '—')}
+  </div>
+  ${boundary}
+  ${signal ? `<p class="discipline">${fresh?'当前纪律':'规则参考'} · ${signal.actionRule}</p>` : ''}
+  <small>${source} · ${esc(sp.quotedAt ? timeLabel(sp.quotedAt) : sp.indexDate || '时间未知')}${sp.indexSource==='TradingView'?' · '+mode:''}</small>
+  <small class="${!basis.valid?'warn-text':''}">${reason}</small>
+  <div class="split light-tools">
+    <button class="btn-link" id="lightExpand" aria-expanded="${watch.open}">计算依据与提醒 ${watch.open?'▴':'▾'}</button>
+    <button class="btn-link" id="btnEditSpEps">更新指标</button>
+  </div>
+  ${watch.open ? `<div class="light-info">
+    <p>回撤 =（指数 ÷ 52 周高点 − 1）× 100%。按未舍入的原值判灯，优先判断回撤。</p>
+    ${limits ? `<p>紫灯 ≥ ${limits.deep}% 回撤 · 蓝灯 ≥ ${limits.dip}% 回撤。其余按远期 PE 判断，超过 ${limits.hot}× 为红灯，达到 ${limits.warm}× 为黄灯，否则为绿灯。${nav('settings','调整规则')}</p>` : ''}
+    <p>远期 PE = 指数 ÷ 未来 12 个月 EPS。${basis.manual ? '本机手填优先。确认后有效 90 天，清空后恢复周报估算。' : '用周报同期指数和公布的 PE 反推 EPS，存在舍入误差。报告超过 14 天需更新。'}${basis.eps ? ' 本次 EPS ≈ '+points(basis.eps)+'。' : ''}</p>
+    ${edges.map(e=>`<div class="split line"><span>${e.to.badge} · ${e.up?'上行':'下行'}${e.inclusive?'达到':'越过'}</span><strong>${points(e.level)} 点</strong></div>`).join('')}
+    <label class="split line">临界提醒<select class="select-field period" id="nearPct">${[0,0.25,0.5,1,2].map(n=>`<option value="${n}" ${watch.near===n?'selected':''}>${n?'距离 ≤ '+n+'%':'关闭临界提醒'}</option>`).join('')}</select></label>
+    <div class="split line">变灯站内提醒已开启<button id="desktopLights" class="btn-outline">${enabledDesktop()?'关闭':'开启'}桌面通知</button></div>
+    <small>页面可见时每分钟检查指数。离线、手动录入或报价超出标注延迟 30 分钟以上时暂停提醒。关闭页面后不推送。</small>
+    <small role="status">${esc(watch.hint)}</small>
+    <h3 class="card-title">本机变灯记录 · ${records.length}</h3>
+    ${records.map(t=>`<div class="split line"><span>${esc(t?.from)} → ${esc(t?.to)}<small>${timeLabel(t?.time)} · ${esc(t?.reason)}</small></span><strong>${points(t?.current)}</strong></div>`).join('') || '<small>从首次有效报价开始对比，仅记录本机观察到的变化，最多 60 条。</small>'}
+  </div>` : ''}`;
+}
+
+function paintSignal() {
+  const card = get('indexCard');
+  if (!card) return;
+  const focus = document.activeElement;
+  if (focus?.id === 'nearPct' && card.contains(focus)) return;
+  const focusId = card.contains(focus) ? focus.id : '';
+  card.innerHTML = renderSignalCard();
+  if (focusId) get(focusId)?.focus({preventScroll:true});
+}
+
+async function toggleDesktopLights() {
+  if (enabledDesktop()) {
+    watch.desktop = false;
+    watch.hint = '';
+  } else {
+    try {
+      watch.desktop = 'Notification' in window && await Notification.requestPermission() === 'granted';
+      watch.hint = watch.desktop ? '通知只显示指数信息。' : '系统通知未获授权，仍显示站内提醒。';
+    } catch (_) { watch.hint = '此浏览器仅支持站内提醒。'; }
+  }
+  savePrefs();
+  paintSignal();
+}
+
+async function pollIndex() {
+  if (document.visibilityState !== 'visible' || liveSyncInFlight || watch.loading || !appState || blocked) return;
+  const ledger = appState;
+  const sp = ledger.market.sp500;
+  const source = sp.indexSource;
+  watch.loading = true;
+  try {
+    const next = await fetchPublicIndex();
+    if (ledger !== appState || source !== sp.indexSource || liveSyncInFlight) return;
+    watch.live = !!next && !(sp.quotedAt && next.quotedAt < sp.quotedAt);
+    if (watch.live) applyLiveMarketToState(ledger,{quotes:{},sp500:next,syncedDate:getTodayStr()});
+    trackLight();
+    paintSignal();
+  } finally { watch.loading = false; }
 }
 
 function bindOverviewEvents(summary) {
@@ -430,11 +608,6 @@ function bindOverviewEvents(summary) {
       ui.showHomeChart = !ui.showHomeChart;
       renderApp();
     });
-  }
-
-  const editEpsBtn = document.getElementById('btnEditSpEps');
-  if (editEpsBtn) {
-    editEpsBtn.addEventListener('click', () => openEditSpEpsModal());
   }
 
   document.querySelectorAll('[data-todo-idx]').forEach(chk => {
@@ -1208,6 +1381,8 @@ function bindImportEvents() {
       }
       storeLedger(next);
       lastEntry = null;
+      watch.live = false;
+      get('indexNotice').hidden = true;
       appState = next;
       blocked = false;
       notice();
@@ -1217,7 +1392,7 @@ function bindImportEvents() {
       saveGistSyncConfig({ ...cfg, lastSyncedAt: res.updatedAt });
       ui.gistSync = { busy: false, status: '云端账本已解密并恢复到当前浏览器。', tone: 'gain' };
       renderApp();
-      if (ui.liveHoldingsQuotes) runLiveSync(false);
+      runLiveSync(false);
     } catch (err) {
       ui.gistSync = { busy: false, status: err.message || '拉取或解密失败。', tone: 'loss' };
       renderApp();
@@ -1238,6 +1413,8 @@ function bindImportEvents() {
       }
       storeLedger(next);
       lastEntry = null;
+      watch.live = false;
+      get('indexNotice').hidden = true;
       appState = next;
       blocked = false;
       notice();
@@ -1251,7 +1428,7 @@ function bindImportEvents() {
         (error instanceof DOMException ? '浏览器未能保存文件，请检查本地存储后重试。' : error.message);
     } finally {
       renderApp();
-      if (imported && ui.liveHoldingsQuotes) runLiveSync(false);
+      if (imported) runLiveSync(false);
     }
   });
   if (btnExport) {
@@ -1274,6 +1451,7 @@ function bindImportEvents() {
       lastEntry = null;
       ui.csvPreview = null;
       ui.csvError = null;
+      clearWatch();
       localStorage.removeItem('longview_live_quotes_v1');
       appState = structuredClone(baseServerState);
       saveState();
@@ -1420,6 +1598,7 @@ function bindTools(summary) {
     if (s.monthlyDcaDay!==day || s.monthlyDcaAmountUsd!==planned) {
       appState.monthlyCycle = {...cycleForMonth(),dueDate:'',plannedUsd:planned};
     }
+    get('indexNotice').hidden = true;
     Object.assign(s,{targets,monthlyDcaDay:day,monthlyDcaAmountUsd:planned,goalUsd:goal,coreSatWeightPct:weight,focusSymbol:focus,rules:{dip,deep,warm,hot}});
     s.categories ||= {};
     active(summary).forEach((h,i)=>{s.categories[h.symbol]=value('group'+i);});
@@ -1627,18 +1806,21 @@ function openEditSpEpsModal() { openQuickQuoteModal(true); }
 
 function openQuickQuoteModal(indexOnly = false) {
   const sp = appState.market.sp500;
+  const opened = {current:sp.current, high:sp.high52w};
   const quotes = appState.market.quotes;
   const syms = indexOnly ? [] : collectLedgerSymbols(appState);
   showModal(`${heading('价格与估值指标')}
     <div class="form-grid">${syms.map((sym,i)=>field('price'+i,sym+' 现价 (USD)',quotes[sym]?.price || '')).join('')}
     ${field('qqSpCur','标普 500 现值',sp.current || '')}
     ${field('qqSpHigh','52 周最高点',sp.high52w || '')}
-    ${field('qqSpEps','预期每股收益 (USD)',sp.forwardEpsConsensus || '')}</div>
+    ${field('qqSpEps','未来 12 个月 EPS（留空用周报估算）',sp.forwardEpsConsensus || '')}</div>
     <p class="muted" id="previewPe"></p>
     <div class="actions"><button class="btn-outline" id="modalCancel">取消</button><button class="btn-primary" id="modalSaveQuote">保存</button></div>`,()=>{
     const preview = () => {
       const current = num('qqSpCur'), high = num('qqSpHigh'), eps = num('qqSpEps');
-      get('previewPe').textContent = high && current > high ? '最高点不能低于现值' : current && eps ? '远期 PE '+(current/eps).toFixed(1) : '缺少估值数据，暂不判断灯色';
+      const model = indexSignal({current,high52w:high,forwardEpsConsensus:eps,epsDate:getTodayStr()},appState.settings.rules,getTodayStr());
+      get('previewPe').textContent = high && current > high ? '最高点不能低于现值' :
+        [model.pe ? '估算远期 PE '+points(model.pe)+'×' : '暂无远期估值', model.signal?.badge || '待补数据'].join(' · ');
     };
     get('modalHost').oninput = preview;
     preview();
@@ -1646,6 +1828,9 @@ function openQuickQuoteModal(indexOnly = false) {
     get('modalSaveQuote').onclick = () => {
       const current = num('qqSpCur'), high = num('qqSpHigh'), eps = num('qqSpEps');
       if (high && current > high || [...get('modalHost').querySelectorAll('input')].some(input=>input.value && Number(input.value)<=0)) return alert('请核对报价和最高点');
+      const editIndex = current !== Number(opened.current || 0) || high !== Number(opened.high || 0);
+      if (editIndex && !(current > 0 && high >= current)) return alert('请同时填写指数和有效的 52 周高点');
+      if (editIndex || eps !== Number(sp.forwardEpsConsensus || 0)) get('indexNotice').hidden = true;
       let changed = false;
       syms.forEach((sym,i)=>{
         const price = num('price'+i);
@@ -1654,10 +1839,19 @@ function openQuickQuoteModal(indexOnly = false) {
           changed = true;
         }
       });
-      if (current && current !== sp.current) Object.assign(sp,{current,indexDate:getTodayStr(),cached:false});
-      if (high) sp.high52w = high;
-      if (eps) sp.forwardEpsConsensus = eps;
-      if (eps && current) sp.forwardPe = current / eps;
+      if (editIndex) {
+        Object.assign(sp,{current,high52w:high,indexDate:getTodayStr(),cached:false,indexSource:'manual',quotedAt:null,updateMode:''});
+        watch.live = false;
+      }
+      if (eps > 0) {
+        if (eps !== sp.forwardEpsConsensus || indexOnly) sp.epsDate = getTodayStr();
+        sp.forwardEpsConsensus = eps;
+      } else {
+        delete sp.forwardEpsConsensus;
+        delete sp.epsDate;
+      }
+      if (eps && sp.current) sp.forwardPe = sp.current / eps;
+      else delete sp.forwardPe;
       if (changed) {lastEntry=null;recordHistoryPoint();}
       saveState();
       closeModal();
@@ -1722,12 +1916,29 @@ function openAddDividendModal() {
    ========================================================================== */
 async function bootstrap() {
   loadPrefs();
+  loadWatch();
   await loadInitialState();
 
   document.addEventListener('click', e=>{
+    if (e.target.closest('#lightExpand')) {
+      watch.open = !watch.open;
+      return paintSignal();
+    }
+    if (e.target.closest('#desktopLights')) return toggleDesktopLights();
+    if (e.target.closest('#btnEditSpEps')) return openEditSpEpsModal();
+    if (e.target.closest('#dismissIndex')) { get('indexNotice').hidden = true; return; }
     if (e.target.closest('[data-undo]')) return undoEntry();
     const target = e.target.closest('[data-go],[data-open-sym]');
     if (target) navigate(target.dataset.go || 'detail',target.dataset.openSym);
+  });
+  document.addEventListener('change',e=>{
+    if (e.target.id === 'nearPct') {
+      watch.near = Number(e.target.value);
+      if (get('indexNotice').dataset.kind === 'near') get('indexNotice').hidden = true;
+      savePrefs();
+      e.target.blur();
+      paintSignal();
+    }
   });
   document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeModal(); });
   get('btnMask').onclick=()=>{
@@ -1773,10 +1984,13 @@ async function bootstrap() {
   // 首次打开：并行拉取实时美股行情 + 当日汇率
   await runLiveSync(false);
 
-  // 页面可见时每 5 分钟自动刷新；切回标签页时立即补刷
+  // 保持持仓和汇率原有频率。其余分钟只刷新公共指数。
+  let minute = 0;
   setInterval(() => {
-    if (document.visibilityState === 'visible') runLiveSync(false);
-  }, 5 * 60 * 1000);
+    if (document.visibilityState !== 'visible') return;
+    if (++minute % 5 || document.activeElement?.matches('#gistTokenInput, #gistPassphraseInput, #gistIdInput')) pollIndex();
+    else runLiveSync(false);
+  }, 60 * 1000);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') runLiveSync(false);
   });
@@ -1813,8 +2027,12 @@ async function runLiveSync(forceFx) {
       return;
     }
     ui.fxInfo = fxData;
+    watch.live = false;
     if (live.sp500 || Object.keys(live.quotes || {}).length) {
       const changed = applyLiveMarketToState(appState, { ...live, ok: live.ok && targetSymbols.length > 0 });
+      watch.live = !!live.sp500 && !live.fromCache && !live.missing?.includes('标普 500') &&
+        live.sp500.quotedAt === appState.market.sp500.quotedAt;
+      trackLight();
       if (live.ok && targetSymbols.length > 0) recordHistoryPoint();
       if (changed) saveState();
       let status = 'ok';
@@ -1833,9 +2051,11 @@ async function runLiveSync(forceFx) {
       ui.liveSync = { status: 'error', includesHoldings: targetSymbols.length > 0 };
     }
   } catch (_) {
+    watch.live = false;
     ui.liveSync = { status: 'error', includesHoldings: targetSymbols.length > 0 };
   } finally {
     liveSyncInFlight = false;
+    if (!watch.live) get('indexNotice').hidden = true;
     renderApp('refresh');
     if (retryWithCurrentState) runLiveSync(false);
   }
