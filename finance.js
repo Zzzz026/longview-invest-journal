@@ -464,3 +464,70 @@ export function planFunds(state, summary, budget, code) {
   const tranche = factor=>code==='purple' ? room : code==='blue' ? Math.min(room,Math.max(0,budget*(factor-1))) : 0;
   return {bank,broker,spendable,protectedUsd,pool,base,defense:budget-base,low:tranche(min),high:tranche(max)};
 }
+
+// 本机试算只读入已结算余额。按分计算各档，末档承接舍入差额。
+export function previewStrategy(state, summary, opt) {
+  const cents=x=>Math.max(0,Math.round((Number(x)||0)*100));
+  const usd=n=>n/100;
+  const f=planFunds(state,summary,0,'green');
+  const monthly=cents(opt.budget);
+  const net=cents(summary.totalValueUsd-summary.inTransitUsd-f.protectedUsd);
+  const keep=Math.round(net*.03);
+  const bank=cents(f.bank-f.protectedUsd);
+  const broker=cents(f.spendable);
+  const held=opt.completed?0:monthly;
+  const cashLeft=Math.max(0,broker-held);
+  const cashHold=Math.max(0,keep-bank-cents(summary.cashEtfUsd));
+  const cash=Math.max(0,cashLeft-cashHold);
+  const eligible=Math.max(0,cashLeft+cents(f.pool)-cashHold);
+  const due=summary.tbills.filter(b=>b.daysLeft>0 && b.daysLeft<=30)
+    .reduce((v,b)=>v+cents(b.faceValueUsd),0);
+  const target=Math.round(net*opt.target/100);
+  const paid=opt.paid.map(cents);
+  const blue=cents(opt.blue);
+  const used=blue+paid.reduce((a,b)=>a+b,0);
+  const maxPlan=state.settings.reserveUsd==null ? Infinity : cents(state.settings.reserveUsd);
+  const auto=Math.min(maxPlan,Math.max(0,target-keep),eligible+used);
+  const start=opt.start==null?auto:cents(opt.start);
+  const draw=opt.draw;
+  const idx={current:100-draw,high52w:100,forwardPe:opt.pe};
+  const legacy=draw==null?null:evaluateTrafficLight(idx,state.settings.rules);
+  const light=draw==null?null:evaluateTrafficLight(idx);
+  const old=legacy?planFunds(state,summary,usd(monthly),legacy.code):null;
+  const code=light?.code;
+  const base=code?Math.round(monthly*(code==='red' ? .5 : code==='yellow' ? .75 : 1)):null;
+  const limit=Math.floor(start*3/10);
+  const pool=Math.max(0,start-blue);
+  const cuts=[0,25,45,65,100].map(x=>Math.round(pool*x/100));
+  const deepest=Math.max(opt.past,...paid.map((v,i)=>v?[20,25,30,40][i]:0));
+  // 已退出紫灯或已使用补仓机会的旧档差额不会重新分给深档。
+  const closed=opt.catchup==='closed' || (code && code!=='purple');
+  const expired=closed ? Math.max(0,cuts[[0,20,25,30,40].indexOf(deepest)]-(used-blue)) : 0;
+  const left=Math.max(0,start-used-expired);
+  const usable=Math.min(cash,left,Math.max(0,maxPlan-used));
+  const blueRoom=(deepest || code==='purple')?0:Math.max(0,limit-blue);
+  const blueExtra=code==='blue' && !opt.completed ? Math.min(blueRoom,usable,Math.round(monthly*(draw>=15?1:.5))) : 0;
+  let balance=usable, owed=0, extra=blueExtra;
+  const steps=[20,25,30,40].map((level,i)=>{
+    const amount=cuts[i+1]-cuts[i];
+    const gap=Math.max(0,amount-paid[i]);
+    const prior=level<=deepest;
+    const catchup=prior && code==='purple' && opt.catchup==='allow';
+    const active=code==='purple' && ((!prior && draw>=level) || catchup);
+    const fill=active ? Math.min(balance,gap) : 0;
+    balance-=fill;
+    extra+=fill;
+    if (active && opt.catchup==='wait') owed+=gap-fill;
+    if (prior && code==='purple' && opt.catchup==='wait') owed+=gap;
+    const status=paid[i]>amount?'超出预算':prior
+      ? !gap?'已用完':code!=='purple'?'旧档已关闭':catchup?'合并补一次':opt.catchup==='wait'?'待到账':'不再追补'
+      : active?'本次触发':'尚未触发';
+    return {level,amount:usd(amount),paid:usd(paid[i]),fill:usd(fill),status};
+  });
+  const invalid=used>start || start>maxPlan || blue>limit || steps.some(s=>s.status==='超出预算');
+  return {old,legacy,light,steps,invalid,base:base==null?null:usd(base),extra:usd(extra),
+    broker:f.broker,protectedUsd:f.protectedUsd,reserved:usd(held),keep:usd(keep),due:usd(due),bills:f.pool,
+    target:usd(target),funded:usd(eligible),cash:usd(cash),usable:usd(usable),start:usd(start),used:usd(used),
+    expired:usd(expired),limit:usd(limit),blueRoom:usd(blueRoom),left:usd(left),owed:usd(owed),deepest,short:usd(Math.max(0,held-broker)),
+    gap:usd(Math.max(0,keep-bank-cents(summary.cashEtfUsd)-cashLeft-cents(f.pool)))};
+}

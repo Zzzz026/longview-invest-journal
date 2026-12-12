@@ -942,3 +942,34 @@ details.card > summary {font-size:15px}
 @media(max-width:600px) {
   .primary-info {grid-template-columns:minmax(0,1fr)}
 }
+
+/* 独立试算和本机解密后的同步对照 */
+.trial-pair .card:last-child {border-color:var(--accent-border);background:var(--accent-bg)}
+.trial .split,.trial-pair .split,.diff-row .split {flex-wrap:wrap}
+.trial .line strong,.trial-pair .line strong {max-width:100%;text-align:left;flex-shrink:1}
+.trial details,.trial .stats {margin-top:16px}
+.trial input[type=checkbox] {accent-color:var(--accent)}
+.trial .actions {justify-content:space-between}
+#trialHistory {padding-top:12px;border-top:1px solid var(--border)}
+#trialResults {display:grid;gap:16px;min-width:0}
+#trialResults .card,#trialResults .two-col-grid {margin:0;min-width:0}
+#trialResults .metric-mid {overflow-wrap:anywhere}
+.modal-card:has(#syncReview) {max-width:660px}
+#syncReview .sync-bases,.diff-values {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#syncReview .sync-bases {margin:14px 0;font-size:14px}
+#syncReview .sync-bases p {margin:0 0 5px;color:var(--text-2)}
+#syncDetails {margin:14px 0;padding:14px;background:var(--surface-muted);border:1px solid var(--border);border-radius:12px}
+.diff-row {padding:14px 0;border-top:1px solid var(--border)}
+.diff-row:last-child {padding-bottom:0}
+.diff-field {padding-top:10px;font-size:14px}
+.diff-field>small {color:var(--accent);font-weight:600}
+.diff-values span {white-space:pre-wrap;overflow-wrap:anywhere}
+#diffPages {margin-top:12px}
+#diffPages[hidden] {display:none}
+#syncReview .warn-text {margin-top:12px}
+@media(max-width:600px) {
+  #syncReview .sync-bases,.diff-values {grid-template-columns:minmax(0,1fr);gap:8px}
+  .diff-values span {display:grid;grid-template-columns:40px minmax(0,1fr)}
+  #syncReview .actions button {width:100%}
+  #syncDetails {padding:10px}
+}

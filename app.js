@@ -9,9 +9,10 @@ import {
   formatQty,
   computePortfolioSummary,
   indexSignal,
-  planFunds
-} from './finance.js?v=20261212-plan';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261212-plan';
+  planFunds,
+  previewStrategy
+} from './finance.js?v=20261213-preview';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-preview';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -19,7 +20,7 @@ import {
   fetchLiveUsMarketData,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261212-plan';
+} from './market-fx.js?v=20261213-preview';
 import {
   loadGistSyncConfig,
   saveGistSyncConfig,
@@ -203,7 +204,7 @@ function renderApp(reason) {
 
   // 顶部栏状态同步
   document.querySelectorAll('.nav-tab').forEach(btn => {
-    const chosen = btn.dataset.tab === (['settings','sandbox','income'].includes(ui.tab) ? 'more' : ui.tab);
+    const chosen = btn.dataset.tab === (['settings','sandbox','income','trial'].includes(ui.tab) ? 'more' : ui.tab);
     btn.classList.toggle('active',chosen);
     btn.setAttribute('aria-current',chosen ? 'page' : 'false');
   });
@@ -282,12 +283,16 @@ function renderApp(reason) {
     footerFx.textContent = `汇率 ${ui.fxInfo.rate.toFixed(4)} (${ui.fxInfo.source}) · ${fxDate}`;
   }
 
-  if (reason === 'refresh' && (['import','settings','review','sandbox'].includes(ui.tab) || document.activeElement?.matches('textarea,input,select'))) return;
+  if (reason === 'refresh' && (['import','settings','review','sandbox','trial'].includes(ui.tab) || document.activeElement?.matches('textarea,input,select'))) return;
   const main = document.getElementById('mainView');
   if (get('btnJumpImport')) get('btnJumpImport').onclick = () => navigate('import');
   if (['review','more','settings'].includes(ui.tab)) {
     main.innerHTML = ui.tab === 'review' ? renderReview(summary) : ui.tab === 'more' ? renderMore() : renderSettings(summary);
     bindTools(summary);
+    return;
+  }
+  if (ui.tab === 'trial') {
+    if (!get('trialForm')) openTrial(summary);
     return;
   }
   if (ui.tab === 'overview') {
@@ -407,6 +412,7 @@ function renderOverviewTab(s, today) {
   </section>`;
   const plan = `<section class="card-accent">${heading(appState.settings.coreSymbol?'本月定投 · '+esc(appState.settings.coreSymbol):'本月定投',nav('settings','设置计划'))}
     ${cycle.plannedUsd ? `<div class="split"><strong class="metric-mid">${money(cycle.plannedUsd)}</strong><span>${esc(cycle.dueDate)} · ${period}</span></div>` : '<p>尚未设置月度金额</p>'}
+    ${nav('trial','对照新旧策略 →')}
     ${planOverview(s)}
     ${cycle.todos.map((t,i)=>`<label class="todo-item"><input type="checkbox" data-todo-idx="${i}" ${t.done?'checked':''}>${esc(t.text)}</label>`).join('')}
     <div class="actions">${cycle.plannedUsd ? `<button class="btn-outline" id="${cycle.completed?'btnUndoCycle':'btnCompleteCycle'}">${cycle.completed?'撤销完成':'标记已完成'}</button>` : ''}
@@ -1443,17 +1449,126 @@ async function mergeNotes(merge,local,cloud,base,left,right) {
   return merge;
 }
 
-function chooseSync({local,cloud,compare,merge,knownVersion}) {
+// 用与业务指纹相同的分组与编号做对照。只显示已知业务字段，不导出对照表。
+const syncFields={
+  settings:'设置',targets:'目标比例',rules:'五色阈值',categories:'分类',core:'核心 %',satellite:'卫星 %',cash:'防守 %',
+  coreSymbol:'常规定投代码',monthlyDcaDay:'定投日',monthlyDcaAmountUsd:'每月金额',bonusCorePct:'奖金核心 %',
+  protectedUsd:'账内应急金',reserveUsd:'备用金上限',blueMin:'蓝灯起始倍数',blueMax:'蓝灯最高倍数',
+  deviationWarnPct:'偏离提醒 %',goalUsd:'资产目标',coreSatWeightPct:'穿透权重 %',focusSymbol:'穿透关注代码',
+  defaultAccent:'默认强调色',dip:'蓝灯回撤 %',deep:'紫灯回撤 %',warm:'黄灯 PE',hot:'红灯 PE',
+  monthlyCycle:'本月',planLog:'完成记录',planStartMonth:'起始月',cycleKey:'月份',dueDate:'计划日期',plannedUsd:'计划金额',
+  completed:'完成状态',completedAt:'完成日期',actualFillPrice:'实际均价',todos:'待办',done:'已勾选',text:'内容',
+  date:'日期',symbol:'代码',quantity:'数量',action:'买卖',price:'价格',amount:'金额',fees:'费用',account:'账户类型',
+  type:'类型',status:'状态',amountUsd:'金额',label:'说明',purchaseDate:'认购日',maturityDate:'到期日',cusip:'短债编号',
+  faceValueUsd:'面值',costUsd:'成本',yieldPct:'年收益率 %',tag:'标签',title:'内容',description:'说明',
+  sourceType:'来源',grossUsd:'税前',withholdingUsd:'预扣',netUsd:'税后',from:'转出',to:'转入',fxCnyAtTx:'汇率',
+  forwardEpsConsensus:'远期 EPS',epsDate:'估值日期',origin:'来源',lastCheckedQuarter:'上次复核季度',
+  noFraudRestatement:'财报复核',dcGrowthAndMarginHealthy:'增长与利润率',nextWatchEvent:'下次关注事项'
+};
+
+function syncDiffRows(left,right) {
+  const records=ledger=>new Map(businessRecords(ledger).map(([group,id,item])=>[
+    group+':'+id,{group,id,item,signature:JSON.stringify(canonical(item))}
+  ]));
+  const a=records(left),b=records(right),rows=[];
+  for (const key of new Set([...a.keys(),...b.keys()])) {
+    const l=a.get(key),r=b.get(key);
+    if (l?.signature===r?.signature) continue;
+    const {group,id}=l||r;
+    const item=l?.item || r?.item;
+    const title=[groupLabels[group],group==='notes'?id:item?.symbol || item?.cusip,item?.date || item?.maturityDate]
+      .filter(Boolean).join(' · ');
+    const shape=v=>group==='plan'?{monthlyCycle:v[0],planLog:v[1],planStartMonth:v[2]}:
+      group==='estimate'?{forwardEpsConsensus:v[0]??null,epsDate:v[1]??null}:v;
+    rows.push({title,group,kind:!l?'仅云端':!r?'仅本机':'两端不同',a:l && shape(l.item),b:r && shape(r.item)});
+  }
+  return rows;
+}
+
+function syncRowDetails(row) {
+  const fields=[];
+  const show=(v,key)=>{
+    if (v===undefined) return '无此项';
+    if (v===null || v==='') return '未设置';
+    if (typeof v==='boolean') return v?'是':'否';
+    if (typeof v==='object') return Array.isArray(v)?'列表':'记录';
+    if (['account','from','to'].includes(key)) return v==='Bank'?'银行':v==='Schwab'?'券商':v==='Demo Broker'?'示例账户':'其他账户';
+    const names={Buy:'买入',Sell:'卖出',deposit:'入金',withdrawal:'出金',settled:'已结算',in_transit:'在途',core:'核心',cash:'防守',satellite:'卫星'};
+    return ['action','status','type','sourceType'].includes(key) && Object.hasOwn(names,v)?names[v]:String(v);
+  };
+  const visit=(l,r,path,key,depth)=>{
+    if (l===r) return;
+    const dynamic=key==='categories' || key==='planLog' || (!depth && row.group==='prices');
+    const object=v=>v!==null && typeof v==='object';
+    if (depth<6 && (object(l) || object(r)) && [l,r].every(v=>v==null || object(v))) {
+      const keys=new Set([...Object.keys(l||{}),...Object.keys(r||{})]);
+      if (keys.size) {
+        let other=false;
+        for (const k of keys) {
+          const x=l && Object.hasOwn(l,k)?l[k]:undefined,y=r && Object.hasOwn(r,k)?r[k]:undefined;
+          if (JSON.stringify(canonical(x))===JSON.stringify(canonical(y))) continue;
+          const label=dynamic && (validSymbol(k) || /^\d{4}-\d{2}$/.test(k)) ? k :
+            Array.isArray(l||r) ? '第 '+(Number(k)+1)+' 项' : Object.hasOwn(syncFields,k)?syncFields[k]:'';
+          if (!label) {other=true;continue;}
+          visit(x,y,[...path,label],k,depth+1);
+        }
+        if (other) fields.push([[...path,'其他字段'].join(' · '),'未展开','未展开']);
+        return;
+      }
+    }
+    fields.push([path.join(' · ') || '内容',show(l,key),show(r,key)]);
+  };
+  visit(row.a,row.b,[],'',0);
+  const fieldHtml=fields.map(([label,l,r])=>`<div class="diff-field"><small>${esc(label)}</small>
+    <div class="diff-values"><span><small>本机</small>${esc(l)}</span><span><small>云端</small>${esc(r)}</span></div></div>`).join('');
+  return `<article class="diff-row"><div class="split"><strong>${esc(row.title)}</strong><small>${row.kind}</small></div>${fieldHtml}</article>`;
+}
+
+function bindSyncDetails(left,right) {
+  const root=get('syncDetails');
+  if (!root) return;
+  let rows,at=0;
+  const draw=()=>{
+    rows ||= syncDiffRows(left,right);
+    const subset=rows.slice(at,at+6);
+    get('syncRows').innerHTML=subset.map(syncRowDetails).join('');
+    get('diffPage').textContent=(at+1)+'–'+(at+subset.length)+' / '+rows.length;
+    get('diffPrev').disabled=!at;
+    get('diffNext').disabled=at+6>=rows.length;
+    get('diffPages').hidden=rows.length<=6;
+  };
+  root.ontoggle=()=>{if (root.open && !rows) draw();};
+  for (const [id,step] of [['diffPrev',-6],['diffNext',6]]) {
+    get(id).onclick=()=>{at+=step;draw();root.scrollIntoView({block:'nearest'});};
+  }
+}
+
+function syncHint(local,cloud,compare,conflicts,canMerge) {
+  if (!compare.total) return '业务记录一致。确认后建立本机对照。';
+  if (!local) return '首次对照，无法判断哪份更新。请展开差异，备份后再选要保留的版本。';
+  if (conflicts) return '两端都有改动，建议先取消并核对备份。';
+  if (canMerge) return '两端改动可以合并。合并会更新本机和云端。';
+  if (!cloud.total) return '只有本机有新改动。要保留这些修改，请选「本机更新云端」。';
+  if (!local.total) return '只有云端有新改动。要接收这些修改，请选「云端替换本机」。';
+  return '请先核对差异，再决定是否覆盖。';
+}
+
+function chooseSync({local,cloud,compare,merge,knownVersion,left,right}) {
   const status = counts => counts ? esc(describeCounts(counts))+'<small>'+esc(describeGroups(counts))+'</small>' : '尚无共同基准';
   const conflicts=merge?.conflict.length;
   const canMerge=merge && !conflicts && local.total && cloud.total && compare.total;
   return new Promise(resolve=>{
     const done = choice=>{ pendingChoice=null; closeModal(); resolve(choice); };
     pendingChoice=()=>done('cancel');
-    showModal(`${heading('核对两端账本')}
-      <p>本机相对上次同步</p>${status(local)}
-      <p>云端相对上次同步</p>${status(cloud)}
+    showModal(`<div id="syncReview">${heading('核对两端账本')}
+      <p>${syncHint(local,cloud,compare,conflicts,canMerge)}</p>
+      ${local?`<div class="sync-bases"><div><p>本机相对上次同步</p>${status(local)}</div><div><p>云端相对上次同步</p>${status(cloud)}</div></div>`:'<small>尚无共同基准，以下仅比较当前两份账本。</small>'}
       <p>用云端替换本机将产生</p>${status(compare)}
+      ${compare.total?`<details id="syncDetails"><summary>查看 ${compare.total} 项差异 · 本机与云端</summary>
+        <small>只在此设备展示，金额单位为美元。仅本机的记录在拉取时会被移除，仅云端的记录在上传覆盖时会被移除。</small>
+        <div id="syncRows"></div>
+        <div class="split" id="diffPages" hidden><button class="btn-outline" id="diffPrev">上一页</button><small id="diffPage"></small><button class="btn-outline" id="diffNext">下一页</button></div>
+      </details>`:''}
       ${conflicts ? `<p class="warn-text">双方同时更改了${esc([...new Set(merge.conflict)].join('、'))}。合并已暂停。取消后先导出本机备份，核对两端差异。</p>` : ''}
       <small>只统计业务记录。行情和自动快照不计入。完成前请勿在另一台设备同时写入。</small>
       <button type="button" class="btn-link" id="syncExport">先导出本机备份</button>
@@ -1463,7 +1578,8 @@ function chooseSync({local,cloud,compare,merge,knownVersion}) {
         ${compare.total ? '<button class="btn-outline" data-choice="pull">云端替换本机</button>' : ''}
         ${compare.total && ((local && !cloud.total) || (!local && knownVersion)) ? '<button class="btn-outline" data-choice="push">本机更新云端</button>' : ''}
         <button class="btn-outline" data-choice="cancel">取消</button>
-      </div>`,()=>{
+      </div></div>`,()=>{
+      bindSyncDetails(left,right);
       get('syncExport').onclick=exportLocal;
       get('modalHost').querySelectorAll('[data-choice]').forEach(b=>b.onclick=()=>done(b.dataset.choice));
     });
@@ -1488,7 +1604,7 @@ async function reconcile(cfg) {
   const base=revisionFor(cfg);
   const merge=base ? await mergeNotes(mergeLedgers(snapshot,cloud,base,left,right),snapshot,cloud,base,left,right) : null;
   guard();
-  const choice=await chooseSync({knownVersion:cfg.lastSyncedAt===res.updatedAt,local:base && diffCounts(base,left),cloud:base && diffCounts(base,right),compare:diffCounts(left,right),merge});
+  const choice=await chooseSync({left:snapshot,right:cloud,knownVersion:cfg.lastSyncedAt===res.updatedAt,local:base && diffCounts(base,left),cloud:base && diffCounts(base,right),compare:diffCounts(left,right),merge});
   if (choice==='cancel') return '已取消，账本未更改。';
   guard();
   let next=snapshot, stamp=res.updatedAt;
@@ -1992,7 +2108,7 @@ function renderReview() {
 
 function renderMore() {
   return `<section class="card">${heading('更多工具')}
-    ${[['settings','偏好与计划','外观、首页、配置目标和五色规则'],['income','股息与利息','税后收入、按月汇总和补录'],['sandbox','模拟与测算','复利、压力测试与再平衡'],['import','导入与账本','CSV、备份、行情权限和加密同步']].map(([id,title,desc])=>`<button class="menu" data-go="${id}"><span>${title}<small>${desc}</small></span>→</button>`).join('')}
+    ${[['settings','偏好与计划','外观、首页、配置目标和五色规则'],['income','股息与利息','税后收入、按月汇总和补录'],['trial','策略试算','对照新旧规则、储备和已用额度'],['sandbox','模拟与测算','复利、压力测试与再平衡'],['import','导入与账本','CSV、备份、行情权限和加密同步']].map(([id,title,desc])=>`<button class="menu" data-go="${id}"><span>${title}<small>${desc}</small></span>→</button>`).join('')}
   </section>`;
 }
 
@@ -2068,6 +2184,111 @@ function bindTools(summary) {
     saveState();
     navigate('overview');
   });
+}
+
+// 试算使用打开时的账本快照，页面切换即丢弃，不参与同步。
+function openTrial(summary) {
+  const model=watchData(),cycle=cycleForMonth();
+  const snapshot=structuredClone({settings:appState.settings,cashBalances:appState.cashBalances});
+  const stamp=model.sp.quotedAt ? timeLabel(model.sp.quotedAt) : model.sp.indexDate;
+  const input=(key,label,v='',attrs='')=>field('trial'+key,label,v,'number','min="0" '+attrs);
+  const initial=model.valid ? Math.max(0,-model.drawdown) : '';
+  const percent=initial===''?'':Number(initial.toFixed(6));
+  const prior=model.pe>0 ? Number(model.pe.toFixed(5)) : '';
+  const main=get('mainView');
+  main.innerHTML=`<section class="card trial">
+    ${heading('策略试算',nav('more','返回更多'))}
+    <small>仅在此页预览 · 离开后清空 · 不改原策略、提醒或账本</small>
+    <form id="trialForm" autocomplete="off">
+      <div class="form-grid">
+        ${input('Budget','基础定投（美元）',cycle.plannedUsd || '')}
+        ${input('Draw','距高点回撤 %',percent,'max="99.999999" placeholder="输入假设回撤"')}
+        ${input('Pe','远期 PE',prior,'placeholder="可留空"')}
+        <label><span class="field-label">草案防守目标</span><select class="select-field" id="trialTarget"><option value="10">10%</option><option value="15" selected>15%</option></select></label>
+      </div>
+      <small>${model.valid?'指数快照 '+esc(stamp || '日期未知')+' · '+(closingObservation(model.sp)?'盘后报价':'未确认收盘'):'暂缺有效指数，可输入假设值'}。回撤填正数，两栏使用相同的回撤与估值。${prior===''?'缺少估值时只判断蓝紫灯。':''}</small>
+      <div class="actions"><button type="button" class="btn-link" id="trialReload">重置并读取最新快照</button>
+        <label><input type="checkbox" id="trialDone" ${cycle.completed?'checked':''}> 本月基础定投已完成</label></div>
+      <details id="trialHistory">
+        <summary>本轮已用额度与补仓记录</summary>
+        <small>旧账本无法辨认加仓批次。默认按新一轮、尚未加仓试算。已有成交时请填本轮起始额度和实际额外投入，勿计入基础定投。</small>
+        <div class="form-grid">
+          ${input('Start','本轮起始额度（美元）','','placeholder="空白按现有资金估计"')}
+          ${input('Blue','蓝灯已用（美元）')}
+          <label><span class="field-label">本轮此前最深紫灯档</span><select class="select-field" id="trialPast"><option value="0">未触发</option>${[20,25,30,40].map(n=>`<option value="${n}">${n}%</option>`).join('')}</select></label>
+          <label><span class="field-label">此前缺口</span><select class="select-field" id="trialCatch">
+            <option value="wait">尚在等短债到账</option><option value="allow">已确认到账，模拟补一次</option>
+            <option value="closed">已补过或退出过紫灯</option></select></label>
+          ${[20,25,30,40].map(n=>input('Paid'+n,n+'% 档已用（美元）')).join('')}
+        </div>
+        <small>已用金额会标记相应及更浅档位已触发。同一轮回撤使用首次进入蓝紫灯时的高点，收盘收复后清空旧档。已退出过紫灯请选「已补过或退出过紫灯」。</small>
+      </details>
+    </form>
+  </section><div id="trialResults" aria-live="polite"></div>`;
+  const update=()=>{
+    const out=get('trialResults'),form=get('trialForm');
+    if (!form.checkValidity() || [...form.querySelectorAll('input[type=number]')].some(e=>Number(e.value)>1e12)) {
+      out.innerHTML='<p class="warn-text">请核对输入。金额和倍数不能为负，回撤需小于 100%。</p>';return;
+    }
+    const raw=value('trialDraw'),pe=value('trialPe');
+    const draw=raw===''?null:Number(raw)===percent?initial:Number(raw);
+    const opt={draw,pe:pe===''?null:Number(pe)===prior?model.pe:Number(pe),budget:num('trialBudget'),
+      target:num('trialTarget'),completed:get('trialDone').checked,blue:num('trialBlue'),
+      paid:[20,25,30,40].map(n=>num('trialPaid'+n)),past:num('trialPast'),catchup:value('trialCatch'),
+      start:value('trialStart')===''?null:num('trialStart')};
+    out.innerHTML=trialResults(previewStrategy(snapshot,summary,opt),opt,summary);
+  };
+  get('trialReload').onclick=()=>openTrial(computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr()));
+  get('trialForm').onsubmit=e=>e.preventDefault();
+  get('trialForm').oninput=update;
+  update();
+}
+
+function trialResults(r,o,s) {
+  const usd=x=>formatMoney(x);
+  const row=(k,v)=>`<div class="split line"><span>${k}</span><strong>${v}</strong></div>`;
+  const unknown=o.draw==null?'待填回撤':'待补估值或规则';
+  const card=(title,light,base,extra,desc)=>`<section class="card">
+    ${heading(title,`<strong>${light?.badge || unknown}</strong>`)}
+    ${row('月度核心',base==null?'—':usd(base))}
+    ${row('月度转防守',base==null?'—':usd(o.budget-base))}
+    ${row('额外加仓',extra)}
+    <small>${desc}</small></section>`;
+  const old=r.old;
+  const oldExtra=!old?'—':usd(old.low)+(old.high-old.low>.005?' 至 '+usd(old.high):'');
+  const memo=r.invalid?'已用额度或分档超出预算，请展开上方记录核对。':
+    !r.light?'请补充回撤或远期估值。':o.completed?'本月基础已完成，仅预览未执行的紫灯档。':
+    r.deepest && r.light.code==='blue'?'本轮进过紫灯，回蓝仅保留 1 倍。':'按已结算现金和本轮剩余额度共同封顶。';
+  return `<div class="two-col-grid trial-pair">
+    ${card('当前规则',r.legacy,old?.base,oldExtra,'沿用原测算口径，含未兑付短债的额度仅供参考，不代表可用现金。')}
+    ${card('新草案 · '+o.target+'%',r.light,r.base,r.invalid || !r.light?'—':usd(r.extra),memo)}
+  </div>
+  <section class="card trial">
+    ${heading('本轮资金','<small>全部按美元</small>')}
+    <div class="stats">${metric('可立即加仓',r.invalid?'—':usd(r.usable))}${metric('30 天内到期面值',usd(r.due))}${metric('本轮已用',usd(r.used))}</div>
+    ${!r.invalid && r.left>r.funded+.005?'<small class="warn-text">手填剩余额度超过可核对资金，差额不计入当前可用现金。</small>':''}
+    ${r.short || r.gap?`<p class="warn-text">${r.short?'基础预算还差 '+usd(r.short)+'。':''}${r.gap?'长期预留缺口 '+usd(r.gap)+'。':''}</p>`:''}
+    ${row('起始额度'+(o.start==null?' · 估算':' · 手填'),usd(r.start))}
+    ${r.expired && !r.invalid?row('已关闭档位 · 不再追补',usd(r.expired)):''}
+    ${row('剩余总额度 · 含未到账部分',r.invalid?'—':usd(r.left))}
+    ${row('蓝灯还能用',r.invalid?'—':usd(r.blueRoom))}
+    ${r.invalid?'':row('本次情景后未触发的紫灯档',r.steps.filter(x=>x.status==='尚未触发').length+' / 4')}
+    <small>已用额只扣预算，账本余额已反映成交，不重复扣现金。默认取防守目标扣除 3% 长期预留、符合条件的资金加本轮已用、已设上限三者中的最低值。</small>
+    <details><summary>查看现金和预留明细</summary>
+      ${row('券商已结算',usd(r.broker))}${row('账内应急金 · 银行优先',usd(r.protectedUsd))}
+      ${row('本月基础预算预留',usd(r.reserved))}${row('草案防守目标',usd(r.target))}
+      ${row('其中长期预留',usd(r.keep))}${row('未到期短债估值',usd(r.bills))}
+      ${row('预留后券商现金',usd(r.cash))}${row('在途 · 不计入可用',usd(s.inTransitUsd))}
+      <small>目标按扣除在途与账内应急金后的资产计算。先留足本月基础预算，长期预留依次由剩余银行现金、防守基金、券商现金和短债覆盖。到期面值需到账核对后才计入现金。</small>
+    </details>
+  </section>
+  <section class="card trial">
+    ${heading('紫灯分档',`<small>${r.deepest?'此前最深 '+r.deepest+'%':'未标记历史档位'}</small>`)}
+    ${r.invalid?'<p class="warn-text">请核对起始金额、备用金上限、蓝灯 30% 上限与各档已用额。</p>':
+      r.steps.map(x=>`<div class="split line"><div><strong>${x.level}% · ${x.status}</strong><small>预算 ${usd(x.amount)}　已用 ${usd(x.paid)}</small></div><span>本次 ${usd(x.fill)}</span></div>`).join('')}
+    ${!r.invalid && r.owed>0?`<p>待到账后核对 ${usd(r.owed)}，退出紫灯则取消。</p>`:''}
+    <small>草案按 10% / 15% 回撤加至 1.5 / 2 倍，紫灯按剩余储备的 25%、20%、20%、35% 分批。同轮补仓一次。远期 PE 达 24 或超过 26 分别保留 75% 或 50% 基础投入。仅作情景比较，不推断历史收盘或成交。</small>
+  </section>`;
 }
 
 function renderSandboxTab(s) {
@@ -2395,7 +2616,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261212-plan',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-preview',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
