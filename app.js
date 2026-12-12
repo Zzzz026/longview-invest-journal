@@ -10,9 +10,10 @@ import {
   computePortfolioSummary,
   indexSignal,
   planFunds,
-  previewStrategy
-} from './finance.js?v=20261213-preview';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-preview';
+  previewStrategy,
+  previewContributions
+} from './finance.js?v=20261213-start';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-start';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -20,7 +21,7 @@ import {
   fetchLiveUsMarketData,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261213-preview';
+} from './market-fx.js?v=20261213-start';
 import {
   loadGistSyncConfig,
   saveGistSyncConfig,
@@ -172,6 +173,13 @@ function prepareBackup(json) {
       (next.planLog != null && !isRecord(next.planLog)) ||
       (next.settings.categories != null && !isRecord(next.settings.categories)) ||
       (next.settings.rules != null && !isRecord(next.settings.rules))) throw new Error('请核对手记和配置格式');
+  if (next.transactions.some(t=>t.reserveAllocation!=null && !validReserve(t,t.reserveAllocation))) throw new Error('请核对加仓标记');
+  if (next.tbills.some(b=>{
+    const r=b.redemption;
+    return r!=null && (!isRecord(r) || typeof r.confirmedOn!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(r.confirmedOn)
+      || r.confirmedOn<b.maturityDate || typeof r.cashIncluded!=='boolean' || !Number.isFinite(r.creditedUsd)
+      || (r.cashIncluded ? r.creditedUsd!==0 : !(r.creditedUsd>0 && r.creditedUsd<=b.faceValueUsd)));
+  })) throw new Error('请核对短债兑付记录');
   computePortfolioSummary(next, ui.fxInfo.rate, getTodayStr());
   return next;
 }
@@ -204,7 +212,7 @@ function renderApp(reason) {
 
   // 顶部栏状态同步
   document.querySelectorAll('.nav-tab').forEach(btn => {
-    const chosen = btn.dataset.tab === (['settings','sandbox','income','trial'].includes(ui.tab) ? 'more' : ui.tab);
+    const chosen = btn.dataset.tab === (['settings','sandbox','income','trial','growth'].includes(ui.tab) ? 'more' : ui.tab);
     btn.classList.toggle('active',chosen);
     btn.setAttribute('aria-current',chosen ? 'page' : 'false');
   });
@@ -283,12 +291,16 @@ function renderApp(reason) {
     footerFx.textContent = `汇率 ${ui.fxInfo.rate.toFixed(4)} (${ui.fxInfo.source}) · ${fxDate}`;
   }
 
-  if (reason === 'refresh' && (['import','settings','review','sandbox','trial'].includes(ui.tab) || document.activeElement?.matches('textarea,input,select'))) return;
+  if (reason === 'refresh' && (['import','settings','review','sandbox','trial','growth'].includes(ui.tab) || document.activeElement?.matches('textarea,input,select'))) return;
   const main = document.getElementById('mainView');
   if (get('btnJumpImport')) get('btnJumpImport').onclick = () => navigate('import');
   if (['review','more','settings'].includes(ui.tab)) {
     main.innerHTML = ui.tab === 'review' ? renderReview(summary) : ui.tab === 'more' ? renderMore() : renderSettings(summary);
     bindTools(summary);
+    return;
+  }
+  if (ui.tab === 'growth') {
+    if (!get('growthForm')) openGrowth(summary);
     return;
   }
   if (ui.tab === 'trial') {
@@ -408,7 +420,7 @@ function renderOverviewTab(s, today) {
       <div class="alloc-row-head"><span>${a.label}</span><span class="${total && a.isWarn ? 'warn-text' : ''}">${a.actualPct.toFixed(1)}% <span class="muted">/ 目标 ${Number(a.targetPct)}%</span></span></div>
       <div class="alloc-track"><div class="alloc-fill" style="width:${Math.max(0,Math.min(100,a.actualPct))}%;background:${colors[i]}"></div><span class="alloc-target-tick" style="left:${Math.min(99,Number(a.targetPct))}%"></span></div>
     </div>`).join('')}</div>
-    <div class="footnote-box">${s.focus && appState.settings.coreSatWeightPct > 0 ? `${esc(s.focus)} 穿透估计 ${s.lookThroughSatPct.toFixed(1)}% · ` : ''}${nav('sandbox','测算新增资金分配 →')}</div>
+    <div class="footnote-box">${s.focus && appState.settings.coreSatWeightPct > 0 ? `${esc(s.focus)} 穿透估计 ${s.lookThroughSatPct.toFixed(1)}% · ` : ''}${nav('growth','规划新增资金 →')}</div>
   </section>`;
   const plan = `<section class="card-accent">${heading(appState.settings.coreSymbol?'本月定投 · '+esc(appState.settings.coreSymbol):'本月定投',nav('settings','设置计划'))}
     ${cycle.plannedUsd ? `<div class="split"><strong class="metric-mid">${money(cycle.plannedUsd)}</strong><span>${esc(cycle.dueDate)} · ${period}</span></div>` : '<p>尚未设置月度金额</p>'}
@@ -422,6 +434,7 @@ function renderOverviewTab(s, today) {
     plan: `<div class="two-col-grid">${allocation}${plan}</div>`,
     stocks: `<section class="card">${heading('持仓明细',nav('detail','查看持仓 →'))}${overviewHoldings(s)}</section>`,
     cash: `<details class="card"><summary>现金与短债　${money(s.defenseUsd)}</summary>
+      ${s.tbills.some(b=>!b.daysLeft)?nav('import','短债到期，核对兑付 →'):''}
       <p>可用 ${money(s.totalCashUsd - s.inTransitUsd)} · 在途 ${money(s.inTransitUsd)} · 防守基金 ${money(s.cashEtfUsd)}</p>
       ${(appState.cashBalances || []).map(c=>`<div class="split line"><span>${esc(c.account)} · ${esc(c.label || c.status)}</span>${money(c.amountUsd)}</div>`).join('')}
       ${s.tbills.map(b=>`<div class="split line"><span>${esc(b.cusip)} · ${esc(b.maturityDate)} 到期<small>面值 ${money(b.faceValueUsd)} · 年收益率 ${Number(b.yieldPct).toFixed(2)}%</small></span><span class="${b.daysLeft<=30?'warn-text':''}">${b.daysLeft ? '剩余 '+b.daysLeft+' 天' : '请核对兑付'}<small>估值 ${money(b.presentValUsd)}</small></span></div>`).join('')}
@@ -1002,6 +1015,7 @@ function undoEntry() {
   if (!lastEntry || !confirm('撤销刚才的手动记录，并恢复对应的现金余额？')) return;
   for (const key of ['transactions','capitalFlows','tbills','dividends']) appState[key].length = lastEntry[key];
   if (appState.transfers) appState.transfers.length=lastEntry.transfers;
+  if (lastEntry.redeemed!=null) delete appState.tbills[lastEntry.redeemed].redemption;
   appState.cashBalances = lastEntry.cashBalances;
   appState.historySnapshots = lastEntry.historySnapshots;
   lastEntry = null;
@@ -1032,13 +1046,176 @@ function health(summary) {
 function agenda(key) {
   const cycle = cycleForMonth();
   const rows = [
-    ...appState.tbills.map(b=>({date:b.maturityDate,title:'短债到期 · '+b.cusip,amount:b.faceValueUsd})),
+    ...appState.tbills.map(b=>({date:b.maturityDate,title:(b.redemption?'短债已兑付 · ':'短债到期 · ')+b.cusip,amount:b.faceValueUsd})),
     ...appState.dividends.map(d=>({date:d.date,title:d.symbol+' 实收',amount:d.netUsd}))
   ];
   if (cycle.plannedUsd) rows.push({date:cycle.dueDate,title:cycle.completed?'本月定投 · 已完成':'计划定投',amount:cycle.plannedUsd});
   const list = rows.filter(r=>String(r.date).startsWith(key)).sort((a,b)=>a.date.localeCompare(b.date));
   return list.length ? `<details class="card"><summary>投资日历 · ${list.length} 项</summary>${list.map(eventRow).join('')}</details>` : '';
 }
+// 已到期只代表需要核对。只有在导入页主动确认，才移除短债估值。
+function billSchedule(summary,edit=false) {
+  const bills=[...summary.tbills].sort((a,b)=>a.daysLeft-b.daysLeft);
+  if (!bills.length) return '';
+  const sum=filter=>formatMoney(bills.filter(filter).reduce((n,b)=>n+Number(b.faceValueUsd),0));
+  const due=bills.filter(b=>!b.daysLeft);
+  const options=appState.tbills.map((b,i)=>!b.redemption && b.maturityDate && b.maturityDate<=getTodayStr()
+    ? `<option value="${i}">${esc(b.maturityDate)} · ${esc(b.cusip)} · ${formatMoney(b.faceValueUsd)} · 购于 ${esc(b.purchaseDate)}</option>` : '').join('');
+  return `<details class="card trial" id="billCalendar" ${due.length?'open':''}>
+    <summary>短债到期表 · ${due.length?'待核对 '+due.length+' 笔':'按面值估算'}</summary>
+    <div class="stats">${metric('已到期未核对',sum(b=>b.daysLeft===0))}${metric('未来 1 至 7 天',sum(b=>b.daysLeft>0 && b.daysLeft<=7))}${metric('未来 8 至 30 天',sum(b=>b.daysLeft>7 && b.daysLeft<=30))}</div>
+    <small>到期面值未自动加入现金。若券商现金快照已包含兑付，请及时核对，避免重复计入资产。</small>
+    ${bills.map(b=>`<div class="split line"><span>${esc(b.maturityDate)} · ${esc(b.cusip)}<small>${b.daysLeft?'还有 '+b.daysLeft+' 天':'请核对兑付'}</small></span><strong>${formatMoney(b.faceValueUsd)}</strong></div>`).join('')}
+    ${!due.length?'':!edit?nav('import','去导入页核对到账 →'):`<form id="redeemForm" autocomplete="off">
+      <div class="form-grid">
+        <label><span class="field-label">已实际兑付的短债</span>
+          <select class="select-field" id="redeemBill" required><option value="">选择一笔</option>${options}</select></label>
+        <label><span class="field-label">账本是否已含这笔现金</span>
+          <select class="select-field" id="redeemMode" required><option value="">请比对券商余额后选择</option>
+          <option value="included">已含，只移除短债估值</option><option value="credit">未含，补记实际净到账</option></select></label>
+        <div id="redeemExtra" hidden>${field('redeemNet','实际净到账（美元）','','number','min="0.01"')}</div>
+      </div>
+      <small>不新增入金或收入记录。账本已含部分到账金额时，请先导入完整现金快照，再选「已含」。</small>
+      <button class="btn-outline" type="submit">核对兑付</button>
+    </form>`}
+  </details>`;
+}
+
+function bindRedemption() {
+  const form=get('redeemForm');
+  if (!form) return;
+  get('redeemMode').onchange=()=>{
+    const credit=value('redeemMode')==='credit';
+    get('redeemExtra').hidden=!credit;
+    get('redeemNet').required=credit;
+    get('redeemNet').disabled=!credit;
+  };
+  form.onsubmit=e=>{
+    e.preventDefault();
+    if (blocked || !form.checkValidity()) return;
+    const i=num('redeemBill'),bill=appState.tbills[i],today=getTodayStr();
+    if (!bill || bill.redemption || !bill.maturityDate || bill.maturityDate>today) return;
+    const included=value('redeemMode')==='included';
+    const add=included ? 0 : num('redeemNet');
+    if (!included && (!(add>0 && add<=Number(bill.faceValueUsd)) || Math.abs(add-Math.round(add*100)/100)>1e-8))
+      return alert('净到账须大于零、至多两位小数且不超过面值，请按券商记录核对。');
+    const action=included?'现金已含兑付，不再增记现金':'券商已结算现金增加 '+formatMoney(add);
+    if (!confirm(`确认 ${bill.cusip} 已实际兑付？账本将移除 ${formatMoney(bill.faceValueUsd)} 的短债估值，${action}。不会计入净投入。`)) return;
+    const next=structuredClone(appState);
+    next.tbills[i].redemption={confirmedOn:today,cashIncluded:included,creditedUsd:add};
+    if (add) next.cashBalances.push({id:'cash-'+crypto.randomUUID(),account:'Schwab',status:'settled',amountUsd:add,label:'短债兑付'});
+    recordHistoryPoint(next);
+    try {storeLedger(next);} catch (_) {return alert('未能保存核对结果，账本未更改。请刷新后核对。');}
+    rememberEntry();
+    lastEntry.redeemed=i;
+    appState=next;
+    ui.csvPreview=null;
+    navigate('overview');
+  };
+}
+
+// 只有用户显式标记的成交才参与草案。原成交金额、原始导入签名和现金均不改写。
+const reserveParts={blue:'蓝灯',p20:'紫灯 20%',p25:'紫灯 25%',p30:'紫灯 30%',p40:'紫灯 40%'};
+const reserveKeys=Object.keys(reserveParts);
+const tradeCents=t=>Math.round(Math.abs(Number(t.quantity)*Number(t.price))*100);
+const reserveTotal=r=>reserveKeys.reduce((n,k)=>n+Math.round(r[k]*100),0);
+function validReserve(t,r) {
+  if (!r || !/buy/i.test(t.action) || !Number.isSafeInteger(tradeCents(t))
+      || typeof r.roundStart!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(r.roundStart)
+      || r.roundStart>t.date || typeof r.merged!=='boolean'
+      || !reserveKeys.every(k=>Number.isFinite(r[k]) && r[k]>=0 && Math.abs(Math.round(r[k]*100)/100-r[k])<1e-8)) return false;
+  const total=reserveTotal(r);
+  return total>0 && total<=tradeCents(t) && (!r.blue || (!r.merged && total===Math.round(r.blue*100)));
+}
+
+function reservePanel() {
+  const options=appState.transactions.map((t,i)=>({t,i})).filter(({t})=>t.reserveAllocation ||
+    (appState.settings.coreSymbol && t.symbol===appState.settings.coreSymbol && /buy/i.test(t.action) && tradeCents(t)>0))
+    .sort((a,b)=>b.t.date.localeCompare(a.t.date));
+  if (!options.length) return '';
+  return `<details class="card trial" id="reservePanel"><summary>标记已成交的核心加仓</summary>
+    <p>仅标记动用储备的部分，普通定投无需操作。同一轮使用同一起始日期，跨档买入可以分开填。</p>
+    <form id="reserveForm" autocomplete="off">
+      <label><span class="field-label">买入成交 · 不含手续费</span>
+        <select class="select-field" id="reserveTrade" required><option value="">请选择</option>
+          ${options.map(({t,i})=>`<option value="${i}">${esc(t.date)} · ${esc(t.symbol)} · ${formatMoney(tradeCents(t)/100)} · 第 ${i+1} 笔${t.reserveAllocation?'（已标记）':''}</option>`).join('')}
+        </select></label>
+      <div id="reserveEdit" hidden>
+        <div class="form-grid">
+          ${field('reserveDate','本轮首次蓝灯或紫灯日期','','date','required')}
+          ${reserveKeys.map(k=>field('reserve_'+k,reserveParts[k]+'（美元）','','number','min="0" inputmode="decimal"')).join('')}
+        </div>
+        <label><input type="checkbox" id="reserveCatch"> 本笔包含短债到账后的合并补仓</label>
+        <p role="status" id="reserveHint"></p>
+        <div class="actions"><button class="btn-outline" type="submit">保存标记</button>
+          <button class="btn-link" type="button" id="reserveRemove">移除标记</button></div>
+      </div>
+    </form>
+    <small>标记随成交加密同步。不会再次扣款，也不会改变原策略。</small>
+    ${nav('trial','去试算页读取标记 →')}
+  </details>`;
+}
+
+function bindReserve() {
+  const form=get('reserveForm');
+  if (!form) return;
+  const selected=()=>value('reserveTrade')===''?null:appState.transactions[num('reserveTrade')];
+  const read=()=>({roundStart:value('reserveDate'),merged:get('reserveCatch').checked,
+    ...Object.fromEntries(reserveKeys.map(k=>[k,num('reserve_'+k)]))});
+  const refresh=()=>{
+    const t=selected();
+    if (!t) return;
+    const used=reserveTotal(read()),limit=tradeCents(t);
+    get('reserveHint').textContent=used>limit?'已超过本笔成交额':
+      '标记加仓 '+formatMoney(used/100)+' · 未标记部分 '+formatMoney((limit-used)/100);
+  };
+  get('reserveTrade').onchange=()=>{
+    const t=selected();
+    get('reserveEdit').hidden=!t;
+    if (!t) return;
+    const r=t.reserveAllocation;
+    get('reserveDate').max=t.date;
+    get('reserveDate').value=r?.roundStart || '';
+    get('reserveRemove').hidden=!r;
+    get('reserveCatch').checked=!!r?.merged;
+    for (const k of reserveKeys) get('reserve_'+k).value=r?.[k] || '';
+    refresh();
+  };
+  const save=r=>{
+    const t=selected();
+    if (!t || blocked) return;
+    if (r && !validReserve(t,r)) return alert('只填实际加仓，保留至多两位小数，不能超过成交额。蓝紫灯请分笔标记，合并补仓限紫灯使用。');
+    if (r?.merged && appState.transactions.some(x=>x!==t && x.reserveAllocation?.roundStart===r.roundStart && x.reserveAllocation.merged))
+      return alert('本轮已有一笔合并补仓，请先核对原标记。');
+    if (!confirm(r?`将这笔成交中的 ${formatMoney(reserveTotal(r)/100)} 标记为额外加仓？不扣减现金。`:'只移除加仓标记，保留成交记录？')) return;
+    const next=structuredClone(appState),trade=next.transactions[num('reserveTrade')];
+    if (r) trade.reserveAllocation=r;
+    else delete trade.reserveAllocation;
+    try {storeLedger(next);} catch (_) {return alert('标记未保存，请刷新后核对。');}
+    lastEntry=null;
+    appState=next;
+    renderApp();
+    get('reservePanel')?.setAttribute('open','');
+  };
+  form.oninput=refresh;
+  form.onsubmit=e=>{e.preventDefault();save(read());};
+  get('reserveRemove').onclick=()=>save(null);
+}
+
+function trialRounds(records) {
+  const rounds=new Map();
+  for (const t of records) {
+    const r=t.reserveAllocation;
+    if (!validReserve(t,r)) continue;
+    const group=rounds.get(r.roundStart) || {count:0,merged:false};
+    group.count++;
+    group.merged ||= r.merged;
+    for (const k of reserveKeys) group[k]=(group[k]||0)+Math.round(r[k]*100);
+    rounds.set(r.roundStart,group);
+  }
+  return rounds;
+}
+
 function fundingPanel(summary) {
   const bank=appState.cashBalances.filter(c=>c.status==='settled' && c.account==='Bank').reduce((n,c)=>n+Number(c.amountUsd),0);
   const broker=appState.cashBalances.filter(c=>c.status==='settled' && ['Schwab','Demo Broker'].includes(c.account)).reduce((n,c)=>n+Number(c.amountUsd),0);
@@ -1460,6 +1637,8 @@ const syncFields={
   completed:'完成状态',completedAt:'完成日期',actualFillPrice:'实际均价',todos:'待办',done:'已勾选',text:'内容',
   date:'日期',symbol:'代码',quantity:'数量',action:'买卖',price:'价格',amount:'金额',fees:'费用',account:'账户类型',
   type:'类型',status:'状态',amountUsd:'金额',label:'说明',purchaseDate:'认购日',maturityDate:'到期日',cusip:'短债编号',
+  reserveAllocation:'加仓标记',roundStart:'本轮起始日',merged:'合并补仓',blue:'蓝灯',p20:'紫灯 20%',p25:'紫灯 25%',p30:'紫灯 30%',p40:'紫灯 40%',
+  redemption:'短债兑付',confirmedOn:'核对日期',cashIncluded:'已含在余额',creditedUsd:'补记现金',
   faceValueUsd:'面值',costUsd:'成本',yieldPct:'年收益率 %',tag:'标签',title:'内容',description:'说明',
   sourceType:'来源',grossUsd:'税前',withholdingUsd:'预扣',netUsd:'税后',from:'转出',to:'转入',fxCnyAtTx:'汇率',
   forwardEpsConsensus:'远期 EPS',epsDate:'估值日期',origin:'来源',lastCheckedQuarter:'上次复核季度',
@@ -1699,7 +1878,9 @@ function renderImportTab(summary) {
 
   return `
     ${entryForm()}
+    ${reservePanel()}
     ${fundingPanel(summary)}
+    ${billSchedule(summary,true)}
     ${health(summary)}
     <section class="card">
       <div class="card-header" style="flex-wrap:wrap;">
@@ -1882,6 +2063,8 @@ function bindImportEvents() {
   }
 
   bindFunding();
+  bindRedemption();
+  bindReserve();
   get('manualEntryForm').onsubmit = manualEntry;
   get('meKind').onchange = () => {
     const kind=value('meKind');
@@ -2040,16 +2223,16 @@ function deductCashFromBalances(amountUsd, balances) {
   appState.cashBalances = (appState.cashBalances || []).filter(c => !balances.includes(c) || c.amountUsd > 0.005);
 }
 
-function recordHistoryPoint() {
+function recordHistoryPoint(state=appState) {
   const today = getTodayStr();
-  const sum = computePortfolioSummary(appState, ui.fxInfo.rate, today);
-  if (!Array.isArray(appState.historySnapshots)) appState.historySnapshots = [];
-  const existing = appState.historySnapshots.find(s => s.date === today);
+  const sum = computePortfolioSummary(state, ui.fxInfo.rate, today);
+  if (!Array.isArray(state.historySnapshots)) state.historySnapshots = [];
+  const existing = state.historySnapshots.find(s => s.date === today);
   if (existing) {
     existing.investedUsd = Number(sum.investedUsd.toFixed(2));
     existing.valueUsd = Number(sum.totalValueUsd.toFixed(2));
   } else {
-    appState.historySnapshots.push({
+    state.historySnapshots.push({
       date: today,
       investedUsd: Number(sum.investedUsd.toFixed(2)),
       valueUsd: Number(sum.totalValueUsd.toFixed(2))
@@ -2065,6 +2248,7 @@ function timeline() {
     ...appState.transactions.map(t=>({date:t.date, title:t.symbol + (/sell/i.test(t.action)?' 卖出':' 买入'),amount:Math.abs(t.amount ?? t.quantity*t.price),tag:t.tag})),
     ...appState.capitalFlows.map(t=>({date:t.date,title:t.type==='withdrawal'?'出金':'入金',amount:t.amountUsd,tag:t.tag})),
     ...appState.dividends.map(t=>({date:t.date,title:t.symbol+' 税后收入',amount:t.netUsd})),
+    ...appState.tbills.filter(t=>t.redemption).map(t=>({date:t.redemption.confirmedOn,title:'已核对兑付 · '+t.cusip,amount:t.redemption.creditedUsd || t.faceValueUsd})),
     ...appState.tbills.map(t=>({date:t.purchaseDate,title:'短债认购',amount:t.costUsd})),
     ...(appState.journal || []),
     ...(appState.transfers || []),
@@ -2108,7 +2292,7 @@ function renderReview() {
 
 function renderMore() {
   return `<section class="card">${heading('更多工具')}
-    ${[['settings','偏好与计划','外观、首页、配置目标和五色规则'],['income','股息与利息','税后收入、按月汇总和补录'],['trial','策略试算','对照新旧规则、储备和已用额度'],['sandbox','模拟与测算','复利、压力测试与再平衡'],['import','导入与账本','CSV、备份、行情权限和加密同步']].map(([id,title,desc])=>`<button class="menu" data-go="${id}"><span>${title}<small>${desc}</small></span>→</button>`).join('')}
+    ${[['settings','偏好与计划','外观、首页、配置目标和五色规则'],['income','股息与利息','税后收入、按月汇总和补录'],['growth','新增资金规划','生活费、核心定投、短债门槛与卫星占比'],['trial','策略试算','对照新旧规则、储备和已用额度'],['sandbox','模拟与测算','复利、压力测试与再平衡'],['import','导入与账本','CSV、备份、行情权限和加密同步']].map(([id,title,desc])=>`<button class="menu" data-go="${id}"><span>${title}<small>${desc}</small></span>→</button>`).join('')}
   </section>`;
 }
 
@@ -2186,8 +2370,109 @@ function bindTools(summary) {
   });
 }
 
+function openGrowth(summary) {
+  const fx=summary.fx,settings=structuredClone(appState.settings);
+  const entry=(id,label,v='')=>field('grow'+id,label,v,'number','min="0" max="1000000000000" inputmode="decimal"');
+  const cycle=cycleForMonth();
+  const planned=cycle.completed ? 0 : Number(cycle.plannedUsd)||0;
+  let currency=ui.currency;
+  const factor=()=>currency==='CNY'?fx:1;
+  get('mainView').innerHTML=`<section class="card trial">
+    ${heading('新增资金规划',nav('more','返回更多'))}
+    <small>只需填本月结余。按账本快照估算，不写入账本，离开即清空。</small>
+    <form id="growthForm" autocomplete="off">
+      <div class="form-grid">
+        ${entry('Savings','本月可分配结余')}
+        <label><span class="field-label">收支单位</span><select class="select-field" id="growUnit">
+          <option value="USD">美元</option><option value="CNY">人民币</option></select></label>
+        ${entry('Income','到手收入（选填，按 40% 试算）')}
+        ${entry('Base','自定剩余基础定投（优先）')}
+      </div>
+      <small>只填尚未记入账本的结余。未填收入或自定金额时，${cycle.completed?'本月已完成，基础额按零计':'按未完成计划 '+formatMoney(planned)}。汇率 ${fx.toFixed(4)} · ${esc(ui.fxInfo.source)} · ${esc(ui.fxInfo.asOf || '日期未知')}。</small>
+      <details><summary>先留生活费与启动费用</summary>
+        <div class="form-grid">${entry('Setup','一次性启动费用')}${entry('Needs','每月自付必要开支')}${entry('Saved','已备妥生活资金')}</div>
+        <small>按启动费用加 3 个月必要开支计算。已备妥部分只抵扣缺口，不转入投资。留空视为已备足。</small>
+      </details>
+      <details><summary>短债门槛与估值情景</summary>
+        <div class="form-grid">${entry('Min','券商单笔最低面值（始终为美元）')}
+        <label><span class="field-label">草案情景</span><select class="select-field" id="growColor">
+          <option value="green">常规 · 先补防守缺口</option><option value="yellow">黄灯 · 基础额的 75%</option>
+          <option value="red">红灯 · 基础额的 50%</option></select></label></div>
+        <small>蓝紫灯按常规分配新增结余，已锁定的加仓储备在策略试算中另算。黄红灯剩余全部留作防守。</small>
+      </details>
+    </form>
+    <div class="actions"><button type="button" class="btn-link" id="growReset">清空并重读账本</button>${nav('trial','查看分档试算 →')}</div>
+  </section>
+  <div id="growthResults" aria-live="polite"></div>${billSchedule(summary)}`;
+  const form=get('growthForm'),unit=get('growUnit');
+  unit.value=currency;
+  form.onsubmit=e=>e.preventDefault();
+  get('growReset').onclick=()=>openGrowth(computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr()));
+  function update() {
+    const out=get('growthResults');
+    if (currency!==unit.value) {
+      const prev=factor();
+      currency=unit.value;
+      for (const el of form.querySelectorAll('input:not(#growMin)')) {
+        if (el.value) el.value=Number((Number(el.value)*factor()/prev).toFixed(2));
+      }
+    }
+    if (!form.checkValidity()) {
+      out.innerHTML='<p class="warn-text">请核对金额，所有输入均需为非负数。</p>';return;
+    }
+    const amount=k=>num('grow'+k)/factor();
+    const base=value('growBase')!=='' ? amount('Base') : value('growIncome')!=='' ? amount('Income')*.4 : planned;
+    const r=previewContributions(summary,settings,{savings:amount('Savings'),base,
+      necessary:amount('Needs'),saved:amount('Saved'),setup:amount('Setup'),color:value('growColor'),minimum:num('growMin')});
+    const cash=x=>formatMoney(x*factor(),currency);
+    const pct=x=>x.toFixed(1)+'%';
+    const loss=x=>r.next*x<.05?'0.0%':'−'+pct(r.next*x);
+    const row=(label,n)=>`<div class="split line"><span>${label}</span><strong>${n}</strong></div>`;
+    const pending=summary.tbills.some(b=>b.daysLeft===0);
+    const dilution=r.need==null?'上限为零，新增资金无法完全稀释已有持仓':!r.need?'已在上限内':
+      '还需新增 '+cash(r.need)+(r.months?'，按本月结余约 '+r.months+' 个月（含本月）':'');
+    out.innerHTML=`<section class="card trial">
+      ${heading('本月如何分配','<small>按 '+currency+' 显示</small>')}
+      ${r.missingCash?`<p class="warn-text">账内已结算现金比应急金设置少 ${cash(r.missingCash)}，本页只剔除已有现金。请核对生活资金缺口后再使用分配结果。</p>`:''}
+      ${pending?'<p class="warn-text">有短债到期待核对。若现金已含兑付金额，资产可能重复计算，请先到导入页核对。</p>':''}
+      ${value('growSavings')===''?'<p>尚未填结余，下方仅展示当前配置。</p>':''}
+      <div class="stats">${metric('先补生活资金',cash(r.living))}${metric('可用于投资',cash(r.free))}${metric('基础额 · 调整前',cash(r.base))}</div>
+      ${r.unfunded?`<p class="warn-text">生活资金仍差 ${cash(r.unfunded)}，本月不分配投资。</p>`:r.free<base?'<small>结余不足，基础额已下调，不动用储备。</small>':''}
+      <small>生活资金与可投资金额合计等于本月结余。基础额已含在可投资金额里。</small>
+    </section>
+    <div class="growth-options">${r.plans.map(p=>`<section class="card trial">
+      ${heading('防守 '+p.target+'%',p.target===15?'<small>候选方案</small>':'')}
+      ${row('新增核心',cash(p.core))}${row('新增防守',cash(p.defense))}${row('尚缺防守',cash(p.gap))}
+      <small>含新增资金后，按目标可规划的短债约 ${formatMoney(p.bills)}。</small>
+      ${p.orders==null?'':`<p>${['先留现金','够一批','可分两批'][p.orders]}<small>按目标比例，一批约需总资产 ${formatMoney(p.threshold)}，两批约需 ${formatMoney(p.twoLots)}。</small></p>`}
+    </section>`).join('')}</div>
+    <section class="card trial">
+      ${heading('组合压力测试','<small>按新增后的实际仓位</small>')}
+      <small>假设核心跌 40%、卫星跌 60%、防守不变。各方案仅用本月结余调整，不假设已经达到目标。</small>
+      ${r.after?r.plans.map(p=>row('防守目标 '+p.target+'% · 组合跌幅',pct(p.risk))).join(''):'<p>有资产或结余后显示。</p>'}
+      ${r.plans[1].risk>=30?'<p class="warn-text">在 15% 方案下，此情景会触及 30% 回撤。请先核对生活资金和持仓集中度，再决定是否额外加仓。</p>':''}
+      <small>这是单次假设冲击，不包含交易、汇率和后续加仓。实际损失可能更大。</small>
+    </section>
+    <section class="card trial">
+      ${heading('存量卫星仓','<small>只靠新增资金稀释</small>')}
+      ${row('占比变化',pct(r.weight)+' → '+pct(r.next))}
+      ${row('回到 '+r.cap+'% 上限',dilution)}
+      ${row('若卫星仓单独跌 30% · 组合影响',loss(.3))}
+      ${row('若卫星仓单独跌 50% · 组合影响',loss(.5))}
+      <small>按直接持有的全部卫星资产估算，不含指数内的间接持仓。假设其他资产、价格和汇率保持不变，新增资金不买卫星。${active(summary).some(h=>!h.quoted)?'缺价持仓暂按成本估算。':''}</small>
+      <details><summary>计算口径与短债门槛</summary>
+        <p>当前资产 ${cash(r.net)}，已剔除在途与账内应急金。防守目标按新增后 ${cash(r.after)} 计算。常规情景先保基础额，再补防守缺口，多余部分投入核心。</p>
+        <p>目标内实际防守资金先留总资产的 3%，剩余一半作为短债预算。按面值近似，包含已有短债，未扣除不可立即动用的资产。这里只判断规模，实际可买数量取决于券商报价、最低数量和已结算余额。</p>
+      </details>
+    </section>`;
+  }
+  form.oninput=update;
+  update();
+}
+
 // 试算使用打开时的账本快照，页面切换即丢弃，不参与同步。
 function openTrial(summary) {
+  const rounds=trialRounds(appState.transactions);
   const model=watchData(),cycle=cycleForMonth();
   const snapshot=structuredClone({settings:appState.settings,cashBalances:appState.cashBalances});
   const stamp=model.sp.quotedAt ? timeLabel(model.sp.quotedAt) : model.sp.indexDate;
@@ -2204,7 +2489,7 @@ function openTrial(summary) {
         ${input('Budget','基础定投（美元）',cycle.plannedUsd || '')}
         ${input('Draw','距高点回撤 %',percent,'max="99.999999" placeholder="输入假设回撤"')}
         ${input('Pe','远期 PE',prior,'placeholder="可留空"')}
-        <label><span class="field-label">草案防守目标</span><select class="select-field" id="trialTarget"><option value="10">10%</option><option value="15" selected>15%</option></select></label>
+        <label><span class="field-label">草案防守目标</span><select class="select-field" id="trialTarget"><option value="10">10%</option><option value="15" selected>15%</option><option value="20">20%</option></select></label>
       </div>
       <small>${model.valid?'指数快照 '+esc(stamp || '日期未知')+' · '+(closingObservation(model.sp)?'盘后报价':'未确认收盘'):'暂缺有效指数，可输入假设值'}。回撤填正数，两栏使用相同的回撤与估值。${prior===''?'缺少估值时只判断蓝紫灯。':''}</small>
       <div class="actions"><button type="button" class="btn-link" id="trialReload">重置并读取最新快照</button>
@@ -2212,6 +2497,18 @@ function openTrial(summary) {
       <details id="trialHistory">
         <summary>本轮已用额度与补仓记录</summary>
         <small>旧账本无法辨认加仓批次。默认按新一轮、尚未加仓试算。已有成交时请填本轮起始额度和实际额外投入，勿计入基础定投。</small>
+        ${rounds.size?`<div class="form-grid">
+          <label><span class="field-label">从已标记成交带入本轮</span>
+            <select id="trialRound" class="select-field">${[...rounds].sort(([a],[b])=>b.localeCompare(a)).map(([date,r])=>`<option value="${esc(date)}">${esc(date)} 起 · ${r.count} 笔</option>`).join('')}</select>
+          </label>
+          <button class="btn-outline" type="button" id="trialRecall">用标记替换下方已用额</button>
+        </div><small id="trialReadStatus" role="status"></small>`:'<small>暂时没有加仓标记。设置常规定投代码后，可在记账页标记核心买入。</small>'}
+        ${nav('import','去记账页管理标记 →')}
+        <details><summary>按本轮锁定高点计算回撤</summary>
+          <div class="form-grid">${input('Peak','本轮首次触发时的 52 周高点')}${input('Close','已确认的指数收盘点位')}</div>
+          <button type="button" class="btn-link" id="trialUsePeak">计算并带入回撤</button>
+          <small id="trialPeakHint" role="status">请自行核对收盘值。收复高点后用上方重置按钮清空历史，下一次触发时再开始新一轮。</small>
+        </details>
         <div class="form-grid">
           ${input('Start','本轮起始额度（美元）','','placeholder="空白按现有资金估计"')}
           ${input('Blue','蓝灯已用（美元）')}
@@ -2224,7 +2521,7 @@ function openTrial(summary) {
         <small>已用金额会标记相应及更浅档位已触发。同一轮回撤使用首次进入蓝紫灯时的高点，收盘收复后清空旧档。已退出过紫灯请选「已补过或退出过紫灯」。</small>
       </details>
     </form>
-  </section><div id="trialResults" aria-live="polite"></div>`;
+  </section><div id="trialResults" aria-live="polite"></div>${billSchedule(summary)}`;
   const update=()=>{
     const out=get('trialResults'),form=get('trialForm');
     if (!form.checkValidity() || [...form.querySelectorAll('input[type=number]')].some(e=>Number(e.value)>1e12)) {
@@ -2237,6 +2534,25 @@ function openTrial(summary) {
       paid:[20,25,30,40].map(n=>num('trialPaid'+n)),past:num('trialPast'),catchup:value('trialCatch'),
       start:value('trialStart')===''?null:num('trialStart')};
     out.innerHTML=trialResults(previewStrategy(snapshot,summary,opt),opt,summary);
+  };
+  get('trialRecall')?.addEventListener('click',()=>{
+    const group=rounds.get(value('trialRound'));
+    if (!group) return;
+    for (const k of reserveKeys) get(k==='blue'?'trialBlue':'trialPaid'+k.slice(1)).value=group[k]/100 || '';
+    get('trialPast').value=String(Math.max(0,...[20,25,30,40].filter(n=>group['p'+n])));
+    get('trialCatch').value=group.merged?'closed':'wait';
+    get('trialReadStatus').textContent='已覆盖已用额和历史档位。请核对本轮起始额度、未成交的最深档位及是否退出过紫灯。';
+    update();
+  });
+  get('trialUsePeak').onclick=()=>{
+    const peak=num('trialPeak'),close=num('trialClose'),hint=get('trialPeakHint');
+    if (!(peak>0 && close>0 && peak<=1e12 && close<=1e12)) {hint.textContent='请填写两个有效的正数。';return;}
+    if (close>=peak) {
+      hint.textContent='已达到锁定高点。请重置试算后开始新一轮，本次未改动。';return;
+    }
+    get('trialDraw').value=Number((100*(1-close/peak)).toFixed(6));
+    hint.textContent='已按输入收盘值带入回撤。修改点位后需重新计算。';
+    update();
   };
   get('trialReload').onclick=()=>openTrial(computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr()));
   get('trialForm').onsubmit=e=>e.preventDefault();
@@ -2265,6 +2581,7 @@ function trialResults(r,o,s) {
   </div>
   <section class="card trial">
     ${heading('本轮资金','<small>全部按美元</small>')}
+    ${o.start==null && (r.used || r.deepest)?'<p class="warn-text">本轮已经开始。当前额度来自最新余额估算，可能包含后来新增的结余。请填写触发时的实际起始额度再核对分档。</p>':''}
     <div class="stats">${metric('可立即加仓',r.invalid?'—':usd(r.usable))}${metric('30 天内到期面值',usd(r.due))}${metric('本轮已用',usd(r.used))}</div>
     ${!r.invalid && r.left>r.funded+.005?'<small class="warn-text">手填剩余额度超过可核对资金，差额不计入当前可用现金。</small>':''}
     ${r.short || r.gap?`<p class="warn-text">${r.short?'基础预算还差 '+usd(r.short)+'。':''}${r.gap?'长期预留缺口 '+usd(r.gap)+'。':''}</p>`:''}
@@ -2616,7 +2933,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-preview',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-start',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);

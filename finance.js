@@ -208,7 +208,7 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
     .filter(c => c.status === 'in_transit')
     .reduce((acc, c) => acc + (Number(c.amountUsd) || 0), 0);
 
-  const tbills = (state.tbills || []).map(tb => {
+  const tbills = (state.tbills || []).filter(tb=>!tb.redemption).map(tb => {
     const expMs = new Date(tb.maturityDate + 'T00:00:00Z').getTime();
     const nowMs = new Date(todayStr + 'T00:00:00Z').getTime();
     const daysLeft = Math.max(0, Math.round((expMs - nowMs) / 86400000));
@@ -530,4 +530,44 @@ export function previewStrategy(state, summary, opt) {
     target:usd(target),funded:usd(eligible),cash:usd(cash),usable:usd(usable),start:usd(start),used:usd(used),
     expired:usd(expired),limit:usd(limit),blueRoom:usd(blueRoom),left:usd(left),owed:usd(owed),deepest,short:usd(Math.max(0,held-broker)),
     gap:usd(Math.max(0,keep-bank-cents(summary.cashEtfUsd)-cashLeft-cents(f.pool)))};
+}
+
+// 起步期只模拟新增资金，不推定存量买入的用途。所有分配先换成美分。
+export function previewContributions(summary, settings, opt) {
+  const cents=x=>Math.max(0,Math.round((Number(x)||0)*100));
+  const usd=x=>x/100;
+  const requested=cents(settings.protectedUsd);
+  const emergency=Math.min(requested,cents((summary.totalCashUsd ?? summary.defenseUsd)-summary.inTransitUsd));
+  const assets=Math.max(0,cents(summary.totalValueUsd-summary.inTransitUsd)-emergency);
+  const defense=Math.max(0,cents(summary.defenseUsd-summary.inTransitUsd)-emergency);
+  const satellite=cents(summary.satelliteUsd);
+  const cap=Number(settings.targets?.satellite ?? 10);
+  const need=cap>0 ? Math.max(0,Math.ceil(satellite*100/cap)-assets) : satellite ? null : 0;
+  const savings=cents(opt.savings);
+  const gap=cents(opt.setup)+3*cents(opt.necessary)-cents(opt.saved);
+  const living=Math.min(savings,Math.max(0,gap));
+  const free=savings-living;
+  const base=Math.min(cents(opt.base),free);
+  const after=assets+free;
+  const split=target=>{
+    const goal=Math.round(after*target/100);
+    const short=Math.max(0,goal-defense);
+    const normal=opt.color==='red' ? Math.round(base*.5) : opt.color==='yellow' ? Math.round(base*.75) : null;
+    const add=normal==null ? Math.min(free-base,short) : free-normal;
+    const flexible=Math.max(0,Math.min(goal,defense+add)-Math.round(after*.03));
+    const minimum=cents(opt.minimum);
+    const leg=Math.floor(flexible/2);
+    // 仅对新增后的实际敞口施压，不假设防守目标已经达到。
+    const risk=after ? ((cents(summary.coreUsd)+free-add)*40+satellite*60)/after : 0;
+    return {target,risk,goal:usd(goal),core:usd(free-add),defense:usd(add),gap:usd(Math.max(0,short-add)),
+      bills:usd(leg),orders:minimum ? Math.min(2,Math.floor(leg/minimum)) : null,
+      threshold:minimum ? usd(Math.ceil(minimum*200/(target-3))) : null,
+      twoLots:minimum ? usd(Math.ceil(minimum*400/(target-3))) : null};
+  };
+  return {net:usd(assets),after:usd(after),living:usd(living),unfunded:usd(Math.max(0,gap-living)),
+    missingCash:usd(requested-emergency),
+    base:usd(base),free:usd(free),cap,need:need==null?null:usd(need),
+    months:!need ? need : savings ? Math.ceil((Math.max(0,gap)+need)/savings) : null,
+    weight:assets ? satellite*100/assets : 0,next:after ? satellite*100/after : 0,
+    plans:[10,15,20].map(split)};
 }

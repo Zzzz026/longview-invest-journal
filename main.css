@@ -973,3 +973,20 @@ details.card > summary {font-size:15px}
   #syncReview .actions button {width:100%}
   #syncDetails {padding:10px}
 }
+
+/* 起步期规划和到期核对 */
+#growthResults,.growth-options {display:grid;gap:16px;min-width:0}
+.growth-options {grid-template-columns:repeat(3,minmax(0,1fr))}
+.growth-options .card:nth-child(2) {border-color:var(--accent-border);background:var(--accent-bg)}
+#growthResults .card {min-width:0;margin:0}
+#growthResults,.trial .metric-mid,#billCalendar,.trial .line {overflow-wrap:anywhere}
+#growthResults .stats,#billCalendar .stats {grid-template-columns:repeat(3,minmax(0,1fr))}
+#growthForm details,#redeemForm,#trialHistory details {padding-top:12px;border-top:1px solid var(--border)}
+#reservePanel .select-field,#billCalendar .select-field,#trialHistory .select-field {width:100%;min-width:0;text-overflow:ellipsis}
+#billCalendar .btn-outline {margin-top:12px}
+#billCalendar {margin-top:16px}
+#reserveEdit[hidden],#reserveRemove[hidden],#redeemExtra[hidden] {display:none}
+#trialHistory .form-grid>* {min-width:0}
+@media(max-width:800px) {
+  .growth-options,#growthResults .stats,#billCalendar .stats {grid-template-columns:minmax(0,1fr)}
+}
