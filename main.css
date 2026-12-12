@@ -1051,3 +1051,28 @@ details.card > summary {font-size:15px}
   .input-field,.select-field {font-size:16px;scroll-margin-bottom:110px}
   .menu,.nav-tab,.btn-outline,.btn-primary,.btn-link {touch-action:manipulation}
 }
+
+/* 信息中心 · 公共市场与分期发布的数据 */
+#macroPanel,#macroReadings {font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.pulse-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:12px 0}
+.pulse-grid>div {padding:14px;border-radius:12px;background:var(--accent-bg);border:1px solid var(--accent-border)}
+.pulse-grid strong {display:block;font-size:22px}
+.pulse-value,.macro-links,.macro-group .split {display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap}
+.macro-group {border-top:1px solid var(--border);margin-top:18px;padding-top:16px}
+.macro-group .split {justify-content:space-between}
+.macro-group .split strong {font-size:16px}
+.macro-row {display:grid;align-items:baseline;grid-template-columns:1.05fr .85fr .85fr 1.25fr;gap:6px;padding:5px 0;text-align:right}
+.macro-row>:first-child {text-align:left}
+.macro-row>:nth-child(n+3),.macro-cols {font-size:13px;color:var(--text-2)}
+.macro-cols {margin-top:6px}
+.macro-row+small {margin-top:6px}
+.macro-links {margin-top:18px;border-top:1px solid var(--border);padding-top:12px}
+.macro-links small {flex-basis:100%}
+#macroReadings .macro-warn,#macroPanel .macro-warn {color:var(--warn)}
+@media(max-width:600px) {
+  .pulse-grid {grid-template-columns:minmax(0,1fr);gap:8px}
+  .pulse-grid>div {padding:12px}
+  .macro-row {font-size:14px;gap:4px;grid-template-columns:1fr .84fr .84fr 1.32fr}
+  .macro-row>:nth-child(n+3),.macro-cols {font-size:12px}
+  #refreshMacro {min-height:44px}
+}

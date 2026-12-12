@@ -16,23 +16,24 @@ import {
   confirmedRound,
   validAccumulation,
   snapshotDrawdown
-} from './finance.js?v=20261213-session';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-session';
+} from './finance.js?v=20261213-macro';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-macro';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
   fetchDailyUsdCny,
   fetchLiveUsMarketData,
+  fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261213-session';
+} from './market-fx.js?v=20261213-macro';
 import {
   loadGistSyncConfig,
   saveGistSyncConfig,
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261213-session';
+} from './cloud-sync.js?v=20261213-macro';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
@@ -263,7 +264,7 @@ function renderApp(reason) {
       : (holdingsLiveActive ? '刷新行情和汇率 ⟳' : '刷新指数和汇率 ⟳');
     liveBtn.title = holdingsLiveActive
       ? `联网拉取本地账本 ${ledgerSymbols.length} 个标的现价、标普 500 与汇率（仅发送代码，不含股数或金额）`
-      : '只查标普 500 和汇率；持仓使用导入快照（可在「导入与账本」开启个股自动拉取）';
+      : '仅查公共指数和汇率，持仓使用导入快照（可在「导入与账本」开启个股自动拉取）';
   }
   const footerQuote = document.getElementById('footerQuoteInfo');
   if (footerQuote) {
@@ -306,6 +307,7 @@ function renderApp(reason) {
   }
   if (ui.tab==='info') {
     main.innerHTML=renderInfo(summary,todayStr);
+    refreshMacro();
     return;
   }
   if (ui.tab==='wealth') {
@@ -2818,17 +2820,164 @@ function renderReview(summary) {
   <section class="card">${heading('记录时间线','<small>交易自动收录</small>')}${entries.map(eventRow).join('')||'<p class="muted">这段时间还没有记录</p>'}</section>`;
 }
 
-// 官方日历截至 2026-12-13。仅在用户点击来源时离开本站，不向外部站点发送账本数据。
+// 仅解析本站静态页面内的公开数据。更新批次单调递增，拒绝残缺或倒退的快照。
+const macroLabels={jobs:'美国就业报告',cpi:'美国消费者价格 CPI',ppi:'美国生产者价格 PPI',pce:'个人消费支出价格 PCE',fed:'美联储议息会议末日'};
+const releaseTimes={jobs:'08:30',cpi:'08:30',ppi:'08:30',pce:'08:30',fed:'14:00',rates:'16:15'};
+function parseMacro(text,prior=null) {
+  const day=s=>typeof s==='string' && /^\d{4}-\d\d-\d\d$/.test(s) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0,10)===s;
+  try {
+    const m=JSON.parse(text);
+    if (!Number.isSafeInteger(m.version) || m.version<1 || !day(m.calendarChecked) ||
+        (prior && (m.version<=prior.version || m.calendarChecked<prior.calendarChecked))) return null;
+    for (const key of Object.keys(macroLabels)) {
+      const dates=m.calendar[key];
+      if (!Array.isArray(dates) || dates.length>60 || !dates.every((d,i)=>day(d) && (!i || d>dates[i-1]))) return null;
+    }
+    for (const key of ['fed','rates','cpi','pce','jobs']) {
+      const r=m.series[key],old=prior?.series[key];
+      const monthly=!['rates','fed'].includes(key);
+      if (typeof r.period!=='string' || !day(r.released) || !day(monthly?r.period+'-01':r.period) || r.period>r.released ||
+          (old && (r.period<old.period || r.released<old.released))) return null;
+      if (key==='rates' && (!day(r.next) || r.next<=r.released)) return null;
+      for (const arr of [r.latest,r.previous]) {
+        if (!Array.isArray(arr) || arr.length!==(key==='cpi'?4:2) ||
+          !arr.every((n,i)=>arr===r.previous && n===null || Number.isFinite(n) &&
+            Math.abs(n)<=(key==='jobs' && !i?100000:100))) return null;
+        if (key==='fed' && arr[0]>arr[1]) return null;
+        if (key==='jobs' && arr[1]<0) return null;
+      }
+    }
+    return m;
+  } catch (_) {return null;}
+}
+const macroState={data:parseMacro(get('macroData')?.textContent),quotes:{},attempt:0,busy:false,missing:[],failed:false};
 function releaseCalendar() {
-  const entries=[['2026-12-15','美国生产者价格 PPI']];
-  for (const [label,days] of [
-    ['美国就业报告',[8,5,5,2,7,4,2,6,3,8,5,3]],
-    ['美国消费者价格 CPI',[13,11,10,13,12,10,14,11,14,14,10,10]],
-    ['美国生产者价格 PPI',[14,12,12,14,13,11,15,10,10,15,12,15]]
-  ]) days.forEach((day,i)=>entries.push(['2027-'+String(i+1).padStart(2,'0')+'-'+String(day).padStart(2,'0'),label]));
-  for (const end of ['01-27','03-17','04-28','06-09','07-28','09-15','10-27','11-17'])
-    entries.push(['2027-'+end,'美联储议息会议末日']);
-  return entries.map(([date,title])=>({date,title,kind:'宏观',detail:title.startsWith('美联储')?'暂定日程':'美东 08:30'}));
+  const data=macroState.data;
+  if (!data) return [];
+  return Object.entries(macroLabels).flatMap(([key,title])=>data.calendar[key].map(date=>({
+    date,title,kind:'宏观',detail:'美东 '+releaseTimes[key]+(key==='fed'?' · 暂定':'')
+  })));
+}
+
+function easternTime(stamp=Date.now()) {
+  return new Intl.DateTimeFormat('en-GB',{timeZone:'America/New_York',hourCycle:'h23',hour:'2-digit',minute:'2-digit'}).format(stamp);
+}
+async function refreshMacro(force=false) {
+  const state=macroState;
+  if (ui.tab!=='info' || document.hidden || state.busy || (!force && Date.now()-state.attempt<290000)) return;
+  state.busy=true;
+  state.attempt=Date.now();
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);
+  const readSnapshot=async()=>{
+    const response=await fetch('./index.html',{cache:'no-store',credentials:'omit',redirect:'error',signal:controller.signal});
+    if (!response.ok) throw new Error();
+    const raw=(await response.text()).match(/<script type="application\/json" id="macroData">([^<]+)<\/script>/)?.[1];
+    if (!raw) throw new Error();
+    const data=parseMacro(raw);
+    if (!data || data.version<(state.data?.version||0)) throw new Error();
+    if (state.data?.version===data.version) {
+      if (JSON.stringify(data)!==JSON.stringify(state.data)) throw new Error();
+      return null;
+    }
+    if (!parseMacro(raw,state.data)) throw new Error();
+    return data;
+  };
+  const button=get('refreshMacro');
+  if (button) {button.disabled=true;button.textContent='正在更新…';}
+  const [snapshot,live]=await Promise.allSettled([readSnapshot(),fetchMacroQuotes()]);
+  clearTimeout(timer);
+  state.busy=false;
+  state.failed=snapshot.status==='rejected' || !navigator.onLine;
+  state.missing=[];
+  for (const k of ['vix','dxy']) {
+    const q=live.value?.[k];
+    if (!q || q.time<(state.quotes[k]?.time||0)) state.missing.push(k);
+    else state.quotes[k]=q;
+  }
+  if (snapshot.value) state.data=snapshot.value;
+  if (ui.tab!=='info') return;
+  if (snapshot.value) return renderApp('refresh');
+  const box=get('macroPanel');
+  if (box) {
+    const focus=document.activeElement?.id==='refreshMacro';
+    box.innerHTML=marketPulse();
+    if (focus) get('refreshMacro')?.focus({preventScroll:true});
+  }
+  const readings=get('macroReadings');
+  if (readings) readings.innerHTML=macroReadings();
+}
+
+function marketPulse() {
+  const {quotes,missing,busy,attempt,failed}=macroState;
+  const tile=(k,title,dp,hint)=>{
+    const q=quotes[k],old=missing.includes(k);
+    if (!q) return `<div><span>${title}</span><strong>—</strong><small>${busy?'正在获取':'暂无有效报价'}</small><small>${hint}</small></div>`;
+    const prev=q.delta==null?null:q.value/(1+q.delta/100);
+    const status=old?'本次缺报 · 保留上次值':Date.now()-q.time>86400000?'距报价已超一天':q.delay;
+    return `<div><span>${title}</span>
+      <div class="pulse-value"><strong>${q.value.toFixed(dp)}</strong>
+        <span class="${q.delta>0?'gain':q.delta<0?'loss':''}">${q.delta==null?'':(q.delta>0?'+':'')+q.delta.toFixed(2)+'%'}</span></div>
+      <small>${prev==null?'昨收未知':'昨收约 '+prev.toFixed(dp)} · ${marketDate()(q.time)} ${easternTime(q.time)}</small>
+      <small class="${old?'macro-warn':''}">${esc(status)}</small><small>${hint}</small></div>`;
+  };
+  return `${heading('市场温度',`<button type="button" class="btn-link" id="refreshMacro" ${busy?'disabled':''}>${busy?'正在更新…':'刷新宏观数据 ↻'}</button>`)}
+    <div class="pulse-grid">
+      ${tile('vix','VIX 波动率指数',2,'反映市场预期波动，不能判断涨跌方向。')}
+      ${tile('dxy','DXY 美元指数',3,'衡量美元相对一篮子货币的走势。换汇请看美元兑人民币。')}
+    </div>
+    <small>TradingView · 美东时间 · 本页可见时约每 5 分钟更新。${attempt?'最近请求 '+easternTime(attempt):''}</small>
+    ${failed?'<small class="macro-warn">未能联网核对官方快照，以下按页面已有数据展示。</small>':''}`;
+}
+
+function macroReadings() {
+  const data=macroState.data;
+  if (!data) return '<p>公开数据暂不可用，请稍后刷新。</p>';
+  const today=marketDate()(Date.now()),clock=easternTime();
+  const official=(url,title)=>`<a href="${url}" target="_blank" rel="noopener noreferrer">${title} ↗</a>`;
+  const bls='https://www.bls.gov/',fed='https://www.federalreserve.gov/',bea='https://www.bea.gov/';
+  const row=(name,x,y,dp=1,unit='%')=>{
+    const show=v=>v.toFixed(dp)+unit;
+    const trend=y==null?'上期缺报':x===y?'持平':(x>y?'↑ ':'↓ ')+Math.abs(x-y).toFixed(dp)+(unit==='%'?' 个百分点':unit);
+    return `<div class="macro-row"><span>${name}</span>
+      <strong>${show(x)}</strong><span>${y==null?'—':show(y)}</span><span>${trend}</span></div>`;
+  };
+  const group=(key,title,url,makeRows,note)=>{
+    const r=data.series[key],time=releaseTimes[key];
+    const next=key==='rates'?r.next:data.calendar[key].find(d=>d>r.released);
+    const stale=next?(today>next || today===next && clock>=time):Date.parse(today)-Date.parse(r.released)>35*86400000;
+    const status=stale?'新一期待核对 · 仍为旧值':next?'下次预计 '+next+' '+time:'下次日期待公布';
+    return `<div class="macro-group">
+      <div class="split"><strong>${official(url,title)}</strong><small class="${stale?'macro-warn':''}">${status}</small></div>
+      <small>${r.period} 数据 · ${r.released} ${time} 发布</small>
+      <div class="macro-row macro-cols"><span>指标</span><span>本期</span><span>上期</span><span>变化</span></div>
+      ${makeRows(r.latest,r.previous)}
+      <small>${note}</small></div>`;
+  };
+  const spread=arr=>Math.round((arr[1]-arr[0])*100);
+  const fedDate=data.series.fed.released.replaceAll('-','');
+  const inflation=(label,x,y)=>row(label+' 同比',x[0],y[0])+row('核心同比',x[1],y[1]);
+  const oldCalendar=Date.parse(today)-Date.parse(data.calendarChecked)>8*86400000;
+  return `${heading('美国宏观数据','<small>美东时间</small>')}
+    <small>按官方发布批次更新。变化与上期比较，可能包含修订。仅供复核，不影响五色信号和定投额度。</small>
+    ${group('rates','美国国债收益率',fed+'releases/h15/',(x,y)=>
+      row('2 年期',x[0],y[0],2)+row('10 年期',x[1],y[1],2)+row('10 年减 2 年',spread(x),spread(y),0,' 基点'),
+      '美联储 H.15 日值。1 基点等于 0.01 个百分点。比较短债续投时，请看实际到期日和券商报价。')}
+    ${group('fed','联邦基金目标区间',fed+'newsevents/pressreleases/monetary'+fedDate+'a.htm',(x,y)=>
+      row('下限',x[0],y[0],2)+row('上限',x[1],y[1],2),
+      '政策利率会影响现金和短债的再投资收益。议息日程可能调整。')}
+    ${group('cpi','消费价格 CPI',bls+'news.release/cpi.htm',(x,y)=>
+      inflation('CPI',x,y)+row('CPI 环比',x[2],y[2])+row('核心环比',x[3],y[3]),
+      '同比看全年价格变化，环比看近期变化。核心指标剔除食品和能源。'+
+      (data.series.cpi.previous.slice(0,2).includes(null)?'上期缺少可比基数，未推算同比。':''))}
+    ${group('pce','个人消费支出价格 PCE',bea+'data/personal-consumption-expenditures-price-index',(x,y)=>inflation('PCE',x,y),
+      '规划长期购买力时可对照不同通胀情景。个人开支涨幅可能与美国整体不同。')}
+    ${group('jobs','就业报告',bls+'news.release/empsit.htm',(x,y)=>
+      row('非农月增减',x[0],y[0],0,' 千人')+row('失业率',x[1],y[1]),
+      '就业数据会修订。定投预算仍以实际到账收入和生活备用金为准。')}
+    <div class="macro-links"><small class="${oldCalendar?'macro-warn':''}">日历核对至 ${data.calendarChecked}${oldCalendar?' · 待复核':''}</small>
+      ${official(fed+'monetarypolicy/fomccalendars.htm','议息')}${official(bls+'schedule/news_release/empsit.htm','就业')}
+      ${official(bls+'schedule/news_release/cpi.htm','CPI')}${official(bls+'schedule/news_release/ppi.htm','PPI')}${official(bea+'news/schedule','PCE')}
+    </div>`;
 }
 
 function infoDates(summary,today) {
@@ -2871,15 +3020,11 @@ function infoMarket() {
 
 function renderInfo(summary,today) {
   const events=infoDates(summary,today);
-  const source=(url,text)=>`<a href="${url}" target="_blank" rel="noopener noreferrer">${text} ↗</a>`;
-  const bls='https://www.bls.gov/',fed='https://www.federalreserve.gov/';
-  const cutoff=marketDate()(Date.now());
-  const latest=(date,next)=>date+(cutoff>=next?' 旧值 · 请核对新发布':' 发布');
-  const macro=(title,val,stamp,url)=>`<div class="split line"><span>${source(url,title)}<small>${stamp}</small></span><strong>${val}</strong></div>`;
   const calendar=list=>list.map(e=>`<div class="split line"><span>${esc(e.title)}<small>${esc(e.detail)}</small></span>
     <strong>${esc(e.date)}</strong></div>`).join('')||'<p class="muted">没有已知日程。</p>';
   const privateEvents=events.filter(e=>e.kind!=='宏观');
   return `<section id="infoMarket" class="card trial">${infoMarket()}</section>
+    <section id="macroPanel" class="card trial">${marketPulse()}</section>
     <section class="card trial">
       ${heading('接下来的安排','<small>按日期排列</small>')}
       <div class="quick-row" id="eventFilter">${[['all','全部'],['account','账本'],['market','宏观']].map(([k,n])=>`<button class="btn-outline" data-events="${k}" aria-pressed="${(ui.events||'all')===k}">${n}</button>`).join('')}</div>
@@ -2892,14 +3037,7 @@ function renderInfo(summary,today) {
       ${!privateEvents.some(e=>e.kind==='分红')?'<small>当前没有可用的未来分红日期，不代表没有分红。</small>':''}
       <div class="actions">${nav('income','查看税后实收 →')}${nav('import','核对现金和短债 →')}</div>
     </section>
-    <section class="card trial">
-      ${heading('美国宏观快照','<small>资料核对至 2026-12-13</small>')}
-      ${macro('联邦基金目标区间','4.00% – 4.25%',latest('2026-12-09','2027-01-27'),fed+'newsevents/pressreleases/monetary20261209a.htm')}
-      ${macro('2026 年 11 月 CPI / 核心 CPI 同比','3.7% / 2.9%',latest('2026-12-10','2027-01-13'),bls+'news.release/archives/cpi_12102026.htm')}
-      ${macro('2026 年 11 月失业率','4.0%',latest('2026-12-04','2027-01-08'),bls+'news.release/archives/empsit_12042026.htm')}
-      <small>随网站版本更新。刷新行情不会更新本栏，宏观数据不参与五色判定。日程列至 2027 年末，调整以官方公告为准。</small>
-      <div class="actions">${source(fed+'monetarypolicy/fomccalendars.htm','议息日历')}${source(bls+'schedule/news_release/empsit.htm','就业')}${source(bls+'schedule/news_release/cpi.htm','CPI')}${source(bls+'schedule/news_release/ppi.htm','PPI')}</div>
-    </section>
+    <section id="macroReadings" class="card trial">${macroReadings()}</section>
     ${primaryCard(summary)}`;
 }
 
@@ -3695,7 +3833,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-session',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-macro',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
@@ -3710,7 +3848,7 @@ async function bootstrap() {
   loadWatch();
   await loadInitialState();
   window.addEventListener('pagehide',()=>lockSession());
-  window.addEventListener('online',()=>queueSession(700));
+  window.addEventListener('online',()=>{queueSession(700);refreshMacro(true);});
   window.addEventListener('focus',()=>queueSession(900));
   document.addEventListener('input',e=>{
     if (e.target.closest('#mainView') && !e.target.closest('#syncPanel')) draftField=e.target;
@@ -3744,6 +3882,7 @@ async function bootstrap() {
   };
   document.addEventListener('click', e=>{
     if (e.target.closest('[data-quick]')) return quickEntry();
+    if (e.target.closest('#refreshMacro')) return refreshMacro(true);
     if (e.target.closest('[data-refresh-info]')) return runLiveSync(true);
     const filter=e.target.closest('[data-events]');
     if (filter) {
@@ -3829,11 +3968,12 @@ async function bootstrap() {
   let minute = 0;
   setInterval(() => {
     if (document.visibilityState !== 'visible') return;
+    refreshMacro();
     if (++minute % 5 || document.activeElement?.matches('#gistTokenInput, #gistPassphraseInput, #gistIdInput')) pollIndex();
     else runLiveSync(false);
   }, 60 * 1000);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') runLiveSync(false);
+    if (document.visibilityState === 'visible') {refreshMacro();runLiveSync(false);}
   });
 }
 

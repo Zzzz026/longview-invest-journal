@@ -1,5 +1,5 @@
 /* 行情、交易所延迟标签及日汇率缓存。 */
-import { deriveHoldings } from './finance.js?v=20261213-session';
+import { deriveHoldings } from './finance.js?v=20261213-macro';
 
 const FX_CACHE_KEY = 'longview_fx_cache_v1';
 const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
@@ -88,6 +88,9 @@ export function collectLedgerSymbols(appState) {
     .sort();
 }
 
+// 用 UTF-8 字节发送，避免浏览器为字符串载荷自动补上媒体类型。
+const scanBody=data=>new TextEncoder().encode(JSON.stringify(data));
+
 const indexRequest = {
   symbols: { tickers: ['SP:SPX'] },
   columns: ['name', 'close', 'change', 'price_52_week_high', 'price_52_week_low', 'update_mode', 'update_time', 'current_session', 'time']
@@ -112,7 +115,7 @@ export async function fetchPublicIndex() {
   const timer = setTimeout(()=>controller.abort(), 6000);
   try {
     const res = await fetch(TV_SCAN_URL, {
-      method: 'POST', body: JSON.stringify(indexRequest), signal: controller.signal
+      method: 'POST', body: scanBody(indexRequest), signal: controller.signal
     });
     return res.ok ? parseIndex((await res.json()).data) : null;
   } catch (_) {
@@ -120,6 +123,33 @@ export async function fetchPublicIndex() {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// 只在信息中心请求两项公共指标。独立于持仓请求、五色判定和账本。
+export async function fetchMacroQuotes() {
+  const names=new Map([['CBOE:VIX','vix'],['TVC:DXY','dxy']]);
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),6500);
+  const quotes={};
+  try {
+    const response=await fetch(TV_SCAN_URL,{
+      method:'POST',signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer',
+      body: scanBody({symbols:{tickers:[...names.keys()]},columns:['close','change','update_mode','update_time']})
+    });
+    if (!response.ok) return quotes;
+    const rows=(await response.json())?.data;
+    for (const row of Array.isArray(rows)?rows:[]) {
+      const key=names.get(row?.s);
+      if (!key || !Array.isArray(row.d)) continue;
+      const [value,change,mode,seconds]=row.d;
+      const time=validStamp(seconds);
+      if (!Number.isFinite(value) || value<=0 || !time || time>Date.now()+300000) continue;
+      const delta=Number.isFinite(change) && change>-100 ? change : null;
+      quotes[key]={value,delta,time,delay:describeDelay([{updateMode:typeof mode==='string'?mode:''}])};
+    }
+  } catch (_) { /* 失败时由信息中心保留本页上次有效值 */ }
+  finally {clearTimeout(timer);}
+  return quotes;
 }
 
 function validStamp(value) {
@@ -140,7 +170,7 @@ export async function fetchLiveUsMarketData(symbols = []) {
   const timer = setTimeout(() => controller.abort(), 6000);
   async function scan(payload) {
     const response = await fetch(TV_SCAN_URL, {
-      method: 'POST', body: JSON.stringify(payload), signal: controller.signal
+      method: 'POST', body: scanBody(payload), signal: controller.signal
     });
     if (response.status===400 && payload.filter && payload.columns.length>stockColumns.length) {
       return scan({...payload,columns:stockColumns});
@@ -293,7 +323,7 @@ export function applyLiveMarketToState(appState, liveData) {
 if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
   const scope = self.registration.scope;
   const prefix = 'longview-shell-' + new URL(scope).pathname + '@';
-  const bucket = prefix + '20261213-session';
+  const bucket = prefix + '20261213-macro';
   const files = ['index.html','tokens.css','main.css','app.js','portfolio.json','market-fx.js',
     'finance.js','charts.js','csv-parser.js','cloud-sync.js','schwab_positions_sample.csv','schwab_transactions_sample.csv'];
   const allow = new Set(files.map(name=>new URL(name,scope).href));

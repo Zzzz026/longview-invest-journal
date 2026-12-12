@@ -9,7 +9,27 @@
   <meta name="description" content="个人长期美股定投记录、标普五色红绿灯纪律与跨账户资产配置手记。" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231D4739'/%3E%3Cpath d='M7 22l6-7 5 4 7-9' fill='none' stroke='%23FAF8F3' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./tokens.css" />
-  <link rel="stylesheet" href="./main.css?v=20261213-session" />
+  <link rel="stylesheet" href="./main.css?v=20261213-macro" />
+<script type="application/json" id="macroData">
+{
+  "version": 1,
+  "calendarChecked": "2026-12-12",
+  "calendar": {
+    "jobs": ["2027-01-08","2027-02-05","2027-03-05","2027-04-02","2027-05-07","2027-06-04","2027-07-02","2027-08-06","2027-09-03","2027-10-08","2027-11-05","2027-12-03"],
+    "cpi": ["2027-01-13","2027-02-11","2027-03-10","2027-04-13","2027-05-12","2027-06-10","2027-07-14","2027-08-11","2027-09-14","2027-10-14","2027-11-10","2027-12-10"],
+    "ppi": ["2026-12-15","2027-01-14","2027-02-12","2027-03-12","2027-04-14","2027-05-13","2027-06-11","2027-07-15","2027-08-10","2027-09-10","2027-10-15","2027-11-12","2027-12-15"],
+    "fed": ["2027-01-27","2027-03-17","2027-04-28","2027-06-09","2027-07-28","2027-09-15","2027-10-27","2027-11-17"],
+    "pce": ["2026-12-23"]
+  },
+  "series": {
+    "fed": {"period":"2026-12-09","released":"2026-12-09","latest":[4,4.25],"previous":[3.75,4]},
+    "rates": {"period":"2026-12-10","released":"2026-12-11","next":"2026-12-14","latest":[4.78,4.93],"previous":[4.78,4.92]},
+    "cpi": {"period":"2026-11","released":"2026-12-10","latest":[3.7,2.9,-0.1,0.2],"previous":[null,null,0.4,0.3]},
+    "pce": {"period":"2026-10","released":"2026-11-25","latest":[3.8,3.3],"previous":[3.7,3.1]},
+    "jobs": {"period":"2026-11","released":"2026-12-04","latest":[-6,4],"previous":[144,4.1]}
+  }
+}
+</script>
 </head>
 <body>
   <div class="app-shell">
@@ -62,6 +82,6 @@
   <!-- 模态弹窗宿主 -->
   <div id="modalHost" class="hidden"></div>
 
-  <script type="module" src="./app.js?v=20261213-session"></script>
+  <script type="module" src="./app.js?v=20261213-macro"></script>
 </body>
 </html>
