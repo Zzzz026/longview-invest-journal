@@ -8,9 +8,10 @@ import {
   formatPct,
   formatQty,
   computePortfolioSummary,
-  indexSignal
-} from './finance.js?v=20261212-dual';
-import { parseSchwabCsvPreview } from './csv-parser.js';
+  indexSignal,
+  planFunds
+} from './finance.js?v=20261212-plan';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261212-plan';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -18,7 +19,7 @@ import {
   fetchLiveUsMarketData,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261212-dual';
+} from './market-fx.js?v=20261212-plan';
 import {
   loadGistSyncConfig,
   saveGistSyncConfig,
@@ -164,6 +165,7 @@ function prepareBackup(json) {
       || !['asOf', 'fxAsOf'].every(key => typeof next.market[key] === 'string')) {
     throw new Error('账本结尾或设置不完整，请保留原文件并重新导出。');
   }
+  if (!validPlan(next.settings)) throw new Error('请核对定投策略设置');
   if ((next.transfers != null && (!Array.isArray(next.transfers) || !next.transfers.every(isRecord))) ||
       (next.journal != null && (!Array.isArray(next.journal) || !next.journal.every(isRecord))) ||
       (next.planLog != null && !isRecord(next.planLog)) ||
@@ -403,11 +405,12 @@ function renderOverviewTab(s, today) {
     </div>`).join('')}</div>
     <div class="footnote-box">${s.focus && appState.settings.coreSatWeightPct > 0 ? `${esc(s.focus)} 穿透估计 ${s.lookThroughSatPct.toFixed(1)}% · ` : ''}${nav('sandbox','测算新增资金分配 →')}</div>
   </section>`;
-  const plan = `<section class="card-accent">${heading('本月定投',nav('settings','设置计划'))}
+  const plan = `<section class="card-accent">${heading(appState.settings.coreSymbol?'本月定投 · '+esc(appState.settings.coreSymbol):'本月定投',nav('settings','设置计划'))}
     ${cycle.plannedUsd ? `<div class="split"><strong class="metric-mid">${money(cycle.plannedUsd)}</strong><span>${esc(cycle.dueDate)} · ${period}</span></div>` : '<p>尚未设置月度金额</p>'}
+    ${planOverview(s)}
     ${cycle.todos.map((t,i)=>`<label class="todo-item"><input type="checkbox" data-todo-idx="${i}" ${t.done?'checked':''}>${esc(t.text)}</label>`).join('')}
     <div class="actions">${cycle.plannedUsd ? `<button class="btn-outline" id="${cycle.completed?'btnUndoCycle':'btnCompleteCycle'}">${cycle.completed?'撤销完成':'标记已完成'}</button>` : ''}
-    ${s.inTransitUsd > 0 ? '<button class="btn-outline" id="btnConvertAch">在途转成交</button>' : ''}</div>
+    ${appState.cashBalances.some(c=>c.status==='in_transit' && c.amountUsd>0 && c.account!=='Bank') ? '<button class="btn-outline" id="btnConvertAch">在途转成交</button>' : ''}</div>
   </section>`;
   const blocks = {
     plan: `<div class="two-col-grid">${allocation}${plan}</div>`,
@@ -419,7 +422,7 @@ function renderOverviewTab(s, today) {
     </details>`,
     recent: `<section class="card">${heading('最近记录',nav('review','月度复盘 →'))}${timeline().slice(0,3).map(eventRow).join('') || '<span class="muted">记账后自动生成记录</span>'}</section>`
   };
-  return hero + '<section class="card" id="indexCard">' + renderSignalCard() + '</section>' + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
+  return hero + '<section class="card" id="indexCard">' + renderSignalCard() + '</section>' + primaryCard(s) + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
 }
 
 // 五色卡只保存公开指数的变灯记录。提醒和通知偏好仅作用于本浏览器。
@@ -1099,20 +1102,141 @@ function reportCard(key,first,last,trades) {
 function planEstimate(model) {
   const cycle=cycleForMonth();
   if (!model.signal || !(cycle.plannedUsd>0)) return '';
+  const summary=computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr());
+  if (appState.settings.coreSymbol) return strategyEstimate(model,summary);
   const budget=Number(cycle.plannedUsd);
-  const available=appState.cashBalances.filter(c=>c.status==='settled' && ['Schwab','Demo Broker'].includes(c.account))
-    .reduce((n,c)=>n+Number(c.amountUsd),0);
-  const reserve=Math.min(Math.max(0,available-budget), Number(appState.settings.reserveUsd) || 0);
-  const code=model.signal.code;
-  const extra=code==='blue'?Math.min(reserve,budget*0.5):code==='purple'?reserve:0;
-  const core=code==='red'?0:code==='yellow'?budget/2:budget;
+  const {base:core,high:extra,spendable:available,defense}=planFunds(appState,summary,budget,model.signal.code);
   return `<details id="planEstimate" ${watch.estimateOpen?'open':''}><summary>本月计划测算 · ${model.signal.badge}</summary>
-    <div class="stats">${metric('核心模拟',money(core+extra))}${metric('防守模拟',money(budget-core))}${metric('其中动用备用金',money(extra))}</div>
+    <div class="stats">${metric('核心模拟',money(core+extra))}${metric('防守模拟',money(defense))}${metric('其中动用备用金',money(extra))}</div>
     <small>按月度全额测算，未扣本月已成交金额。绿灯全额计入核心，黄灯均分，红灯转入防守。蓝灯最多额外模拟半个月，紫灯以自设备用金额度为限。备用金仅来自超过月度计划的券商可用现金。</small>
     <p>${cycle.completed?'本月已标记完成。':''}${model.fresh?'':'按最近快照演示。'}${available<budget?'券商可用现金低于计划，请先核对余额。':''}仅供核对计划，不下单、不记账。</p>
     ${nav('settings','设置月度额度与备用金上限 →')}
   </details>`;
 }
+function primaryCard(summary) {
+  const settings=appState.settings;
+  const sym=settings.coreSymbol;
+  if (!sym) return `<div class="split setup-plan"><small>还没有指定常规定投标的</small>${nav('settings','导入策略或手填 →')}</div>`;
+  const q=appState.market.quotes[sym] || {};
+  const held=active(summary).some(h=>h.symbol===sym);
+  const lastQuote=q.quotedAt && q.origin==='联网' && Date.now()-q.quotedAt>30*60000;
+  const status=!held?'尚无该标的持仓，不发起行情查询':!ui.liveHoldingsQuotes?'自动报价已关闭':ui.liveSync.status==='loading'?'查询中':
+    ui.liveSync.status==='error' || ui.liveSync.status==='cache' || ui.liveSync.missing?.includes(sym)?'本轮无有效报价，沿用快照':lastQuote?'最近报价已超过 30 分钟':'自动报价已开启';
+  const time = q.quotedAt && q.origin==='联网' ? '源时间 '+timeLabel(q.quotedAt) :
+    q.quoteDate ? '记录于 '+esc(q.quoteDate) : '无日期';
+  const fx=ui.fxInfo;
+  const dateLabel=stamp=>Number.isFinite(stamp) && stamp>0 && stamp<4102444800000 ? new Date(stamp).toISOString().slice(0,10) : '待公布';
+  const events=Array.isArray(q.distributions)? q.distributions.filter(d=>d && (d.ex || d.pay)) : [];
+  const divs=events.filter((d,i)=>events.findIndex(t=>t.ex===d.ex && t.pay===d.pay)===i)
+    .map(d=>`<div class="split line"><span>除息 ${dateLabel(d.ex)}<small>支付 ${dateLabel(d.pay)}</small></span><strong>${d.amount>0 ? '每份 $'+Number(d.amount).toFixed(5) : '金额待公布'}</strong></div>`).join('');
+  return `<section class="card" id="primaryCard">
+    ${heading('常规定投 · '+esc(sym),nav('settings','策略设置'))}
+    <div class="primary-info">
+      <div>${metric('最近报价 · USD',q.price>0?formatMoney(q.price):'—')}<small>${esc(q.origin || '账本')} · ${time}</small></div>
+      <div>${metric('美元兑人民币',Number(fx.rate).toFixed(4))}<small>${esc(fx.source)} · ${esc(fx.asOf || '无日期')}</small></div>
+    </div>
+    <small>${status}${!lastQuote && q.origin==='联网' && q.delayLabel?' · '+esc(q.delayLabel):''} · ${nav('import','行情权限')}</small>
+    <details id="distributionInfo" ${ui.divOpen?'open':''}><summary>分红日历${events.length?' · '+events.length+' 项':' · 暂无公告数据'}</summary>
+      ${divs || '<p>行情源尚未提供有效分红日期，可在简报中核对发行人公告。</p>'}
+      <small>${events.length?'行情快照 '+esc(q.distributionDate || '日期未知')+' · ':''}仅供核对，税后收入按实际到账记录。${nav('income','查看实收')}</small>
+    </details>
+  </section>`;
+}
+
+function planSettings(s) {
+  return `<section class="card">
+    ${heading('常规定投策略','<button type="button" class="btn-outline" id="choosePlan">导入本机说明</button>')}
+    <input hidden type="file" accept=".md,.txt,text/plain,text/markdown" id="planFile">
+    <small>可选择 Markdown 或纯文本。只预览核心代码、配置目标、日期和比例规则，不保留原文，不录入交易或开启行情。</small>
+    <div id="planPreview" role="status"></div>
+    <div class="form-grid">
+      ${field('coreSymbol','唯一常规定投代码',s.coreSymbol || '','text','maxlength="12" autocomplete="off"')}
+      ${field('bonusPct','奖金投向核心 %',s.bonusCorePct ?? '')}
+      ${field('protectedUsd','账内应急金 (USD)',s.protectedUsd || '')}
+      ${field('blueMin','蓝灯起始倍数',s.blueMin ?? 1.5)}
+      ${field('blueMax','蓝灯最高倍数',s.blueMax ?? 2)}
+    </div>
+    <small>常规定投代码自动归入核心。账内应急金先从银行现金预留，再从券商现金预留，仍计入资产，不参与计划测算。账外应急金无需填写。</small>
+  </section>`;
+}
+
+function bindPlanFile() {
+  const input=get('planFile');
+  if (!input) return;
+  get('choosePlan').onclick=()=>input.click();
+  input.onchange=async()=>{
+    const file=input.files[0];
+    input.value='';
+    if (!file) return;
+    const preview=get('planPreview');
+    const request=Symbol();
+    input.pendingPreview=request;
+    preview.replaceChildren();
+    if (file.size>512*1024) {preview.textContent='说明文件过大，请选择精简的策略说明。';return;}
+    try {
+      const plan=readPlan(await file.text());
+      if (!preview.isConnected || input.pendingPreview!==request) return;
+      const values={coreSymbol:plan.coreSymbol,...plan.targets,...plan.rules,day:plan.monthlyDcaDay,
+        bonusPct:plan.bonusCorePct,blueMin:plan.blueMin,blueMax:plan.blueMax};
+      const items=[
+        '常规定投 '+plan.coreSymbol,
+        plan.targets && '核心 / 卫星 / 防守 '+Object.values(plan.targets).join('% / ')+'%',
+        plan.monthlyDcaDay && '每月 '+plan.monthlyDcaDay+' 日',
+        plan.bonusCorePct!=null && '奖金核心占比 '+plan.bonusCorePct+'%',
+        plan.rules && '回撤阈值 '+plan.rules.dip+'% / '+plan.rules.deep+'% · 远期 PE '+plan.rules.warm+' / '+plan.rules.hot,
+        plan.blueMin && '蓝灯 '+plan.blueMin+'–'+plan.blueMax+' 倍'
+      ].filter(Boolean);
+      preview.innerHTML=`<div class="card-accent"><strong>策略预览 · 尚未写入</strong>
+        ${items.map(item=>`<div>${esc(item)}</div>`).join('')}
+        <small>未识别的设置维持原值。核对后点击下方按钮，再到页尾保存。</small>
+        <div class="actions"><button id="applyPlan" class="btn-outline">填入设置</button><button id="cancelPlan" class="btn-link">取消</button></div></div>`;
+      get('cancelPlan').onclick=()=>preview.replaceChildren();
+      get('applyPlan').onclick=()=>{
+        for (const [key,v] of Object.entries(values)) if (v!==undefined) get(key).value=v;
+        preview.textContent='已填入表单，点击页尾「保存偏好与计划」后生效。';
+      };
+    } catch (_) { if (input.pendingPreview===request) preview.textContent='无法确认唯一的核心仓标题。请使用“核心仓：代码”标题或手动填写。'; }
+  };
+}
+
+function planOverview(summary) {
+  const s=appState.settings;
+  if (!s.coreSymbol) return '';
+  const split=s.bonusCorePct;
+  const funds=planFunds(appState,summary,0,'green');
+  return `<details class="plan-sources" id="planSources" ${ui.sourcesOpen?'open':''}>
+    <summary>奖金、在途与防守资金</summary>
+    <p>${split!=null ? `年度奖金单独分配 · ${Number(split)}% 核心 / ${100-Number(split)}% 直接短债` : '奖金比例未设置'} · ${nav('sandbox','测算奖金')}</p>
+    <div class="split line">在途 · 待到账核对<strong>${money(summary.inTransitUsd)}</strong></div>
+    <div class="split line">A 池 · 过渡基金<strong>${money(summary.cashEtfUsd)}</strong></div>
+    <div class="split line">B 池 · 未到期短债估值<strong>${money(funds.pool)}</strong></div>
+    <div class="split line">账内应急预留<strong>${money(funds.protectedUsd)}</strong></div>
+    <small>在途资金与奖金单列，应急预留不重复计入资产。${funds.protectedUsd>funds.bank+funds.broker?'已结算现金不足以覆盖应急预留。':''}${nav('import','核对资金')}</small>
+  </details>`;
+}
+
+function strategyEstimate(model,summary) {
+  const s=appState.settings,cycle=cycleForMonth(),budget=Number(cycle.plannedUsd);
+  if (!(budget>0)) return '';
+  const code=model.signal.code;
+  const f=planFunds(appState,summary,budget,code);
+  const range=(lo,hi)=>money(lo)+(Math.abs(hi-lo)>0.005?' – '+money(hi):'');
+  const q=appState.market.quotes[s.coreSymbol];
+  const extra=code==='blue' || code==='purple';
+  const price=Number(q?.price);
+  const priceTime=q?.quotedAt && q.origin==='联网'? timeLabel(q.quotedAt) : q?.quoteDate;
+  const units=x=>formatQty(Math.floor(x/price*10000)/10000);
+  return `<details id="planEstimate" ${watch.estimateOpen?'open':''}><summary>月度计划 · ${esc(s.coreSymbol)} · ${model.signal.badge}</summary>
+    <div class="split line">月度资金投向核心<strong>${money(f.base)}</strong></div>
+    <div class="split line">月度资金转入防守<strong>${money(f.defense)}</strong></div>
+    ${extra?`<div class="split line">B 池${code==='purple'?'可分批动用上限':'分批模拟'}<strong>${range(f.low,f.high)}</strong></div>
+      <small>${f.high>0?'以未到期短债估值为上限，需先核实兑付与结算。':'当前可模拟额度为零，维持月度金额。'}</small>`:''}
+    <div class="split line">${code==='purple'?'含后续分批的总上限':'核心模拟合计'}<strong>${range(f.base+f.low,f.base+f.high)}</strong></div>
+    ${f.base>0 && price>0 ? `<small>按 ${esc(priceTime || '日期未知')} 的 ${formatMoney(price)} 估算约 ${units(f.base+f.low)}${f.high>f.low?' – '+units(f.base+f.high):''} 份，未计费用。</small>`:''}
+    <p>${!model.fresh?'按最近快照演示。':''}${cycle.completed?'本月已标记完成。':''}${f.spendable<budget?'扣除应急预留后，券商现金低于月度预算。':''}以整月计划测算，不扣已成交金额，不自动下单或记账。</p>
+  </details>`;
+}
+
 function entryForm() {
   return `<section class="card">
     ${heading('记一笔',nav('income','股息与利息 →'))}
@@ -1125,7 +1249,7 @@ function entryForm() {
         <label><span class="field-label">理由（可选）</span>${tags()}</label>
       </div>
       <label class="hidden" id="accountPicker"><span class="field-label">资金账户</span><select class="select-field" id="meAccount"><option value="Schwab">券商</option><option value="Bank">银行</option></select></label>
-      <div class="form-grid" id="meTradeFields">${field('meSymbol','代码','','text')}${field('meQty','股数')}${field('mePrice','成交价 (USD)')}</div>
+      <div class="form-grid" id="meTradeFields">${field('meSymbol','代码',appState.settings.coreSymbol || '','text')}${field('meQty','股数')}${field('mePrice','成交价 (USD)')}</div>
       <div class="form-grid hidden" id="bondFields">${field('bondCode','短债编号','','text')}${field('face','面值 (USD)')}${field('maturity','到期日','','date')}</div>
       <div class="form-grid">${field('meAmount','金额 (USD)，交易可按股数推算')}${field('meFx','交易日汇率，默认当前汇率',ui.fxInfo.rate.toFixed(4))}</div>
       <div class="actions"><button class="btn-primary" id="btnSubmitManual" type="submit">保存记录</button><small id="manualHint">买入从可用现金扣除，余额不足时先提示</small></div>
@@ -1645,6 +1769,8 @@ function bindImportEvents() {
   get('manualEntryForm').onsubmit = manualEntry;
   get('meKind').onchange = () => {
     const kind=value('meKind');
+    if (kind==='sell' && value('meSymbol')===appState.settings.coreSymbol) get('meSymbol').value='';
+    if (kind==='buy' && !value('meSymbol')) get('meSymbol').value=appState.settings.coreSymbol || '';
     get('accountPicker').classList.toggle('hidden',!['deposit','withdrawal'].includes(kind));
     get('meTradeFields').classList.toggle('hidden',!['buy','sell'].includes(kind));
     get('bondFields').classList.toggle('hidden',kind!=='tbill');
@@ -1881,9 +2007,10 @@ function renderSettings(summary) {
       ${[...new Set([...order,...Object.keys(optionalBlocks)])].filter(k=>Object.hasOwn(optionalBlocks,k)).map(k=>`<div class="split line"><label><input type="checkbox" value="${k}" ${order.includes(k)?'checked':''}> ${optionalBlocks[k]}</label><button class="btn-outline" data-up>上移</button></div>`).join('')}
     </div></details>
   </section>
+  ${planSettings(s)}
   <section class="card">${heading('月度计划与资产目标')}
-    <div class="form-grid">${field('day','每月定投日',s.monthlyDcaDay)}${field('planned','每月金额 (USD)',s.monthlyDcaAmountUsd || '')}${field('goal','目标资产 (USD)',s.goalUsd || '')}${field('reserveUsd','可模拟动用的备用金上限 (USD)',s.reserveUsd || '')}</div>
-    <small>月末不足天数时按最后一天计算。金额留空表示不设置。</small>
+    <div class="form-grid">${field('day','每月定投日',s.monthlyDcaDay)}${field('planned','每月金额 (USD)',s.monthlyDcaAmountUsd || '')}${field('goal','目标资产 (USD)',s.goalUsd || '')}${field('reserveUsd','可模拟动用的备用金上限 (USD)',s.reserveUsd ?? '')}</div>
+    <small>月末不足天数时按最后一天计算。设置常规定投代码后，备用金上限仅用于短债模拟，留空按未到期短债估值计算，填 0 停用。</small>
   </section>
   <section class="card">${heading('资产分类与目标','<small>合计 100%</small>')}
     <div class="form-grid">${keys.map(k=>field(k,groups[k]+' %',s.targets[k])).join('')}</div>
@@ -1896,6 +2023,7 @@ function renderSettings(summary) {
 }
 
 function bindTools(summary) {
+  bindPlanFile();
   get('period')?.addEventListener('change',()=>{ui.period=value('period');renderApp();});
   get('addThought')?.addEventListener('click',()=>{
     const tag=value('reason'), title=value('thought');
@@ -1924,13 +2052,17 @@ function bindTools(summary) {
     if (pct.some(p=>p<0 || p>100) || Math.abs(pct.reduce((a,b)=>a+b,0)-100)>1e-6) return alert('各类目标应在 0 至 100 之间，合计为 100%');
     if (!Number.isInteger(day) || day<1 || day>31 || num('reserveUsd')<0 || planned<0 || goal<0 || weight<0 || weight>100 || (focus && !validSymbol(focus))) return alert('请检查日期、金额、标的与权重');
     if (!(dip>0 && deep>dip && deep<=100 && warm>0 && hot>warm)) return alert('请检查回撤与市盈率阈值的顺序');
+    const coreSymbol=value('coreSymbol').toUpperCase(), bonusCorePct=value('bonusPct')===''?null:num('bonusPct');
+    const protectedUsd=num('protectedUsd'), blueMin=num('blueMin'), blueMax=num('blueMax');
+    if (!validPlan({coreSymbol,bonusCorePct,protectedUsd,blueMin,blueMax})) return alert('请检查代码、奖金比例、应急金及蓝灯倍数（1 至 5 倍，起始不高于上限）');
     if (s.monthlyDcaDay!==day || s.monthlyDcaAmountUsd!==planned) {
       appState.monthlyCycle = {...cycleForMonth(),dueDate:'',plannedUsd:planned};
     }
     get('indexNotice').hidden = true;
-    Object.assign(s,{targets,reserveUsd:num('reserveUsd'),monthlyDcaDay:day,monthlyDcaAmountUsd:planned,goalUsd:goal,coreSatWeightPct:weight,focusSymbol:focus,rules:{dip,deep,warm,hot}});
+    Object.assign(s,{coreSymbol,bonusCorePct,protectedUsd,blueMin,blueMax,targets,reserveUsd:value('reserveUsd')===''?null:num('reserveUsd'),monthlyDcaDay:day,monthlyDcaAmountUsd:planned,goalUsd:goal,coreSatWeightPct:weight,focusSymbol:focus,rules:{dip,deep,warm,hot}});
     s.categories ||= {};
     active(summary).forEach((h,i)=>{s.categories[h.symbol]=value('group'+i);});
+    if (coreSymbol) s.categories[coreSymbol]='core';
     ui.sections=[...document.querySelectorAll('#modules input:checked')].map(x=>x.value);
     savePrefs();
     saveState();
@@ -1956,6 +2088,7 @@ function renderSandboxTab(s) {
   return `<section class="card">${heading('长期复利模拟',nav('more','返回更多'))}
     <small>从当前总资产出发，按月末投入和年末追加估算。仅为假设，未计税费。</small>
     <div class="form-grid">${field('years','年数',sb.years)}${field('monthlyUsd','每月投入 (USD)',monthly)}${field('annualBonusUsd','每年追加 (USD)',sb.annualBonusUsd)}${field('coreCagr','假设年化 %',sb.coreCagr)}</div>
+    ${appState.settings.bonusCorePct!=null ? `<p>每年追加分配 · 核心 ${money(sb.annualBonusUsd*appState.settings.bonusCorePct/100)} / 直接短债 ${money(sb.annualBonusUsd*(1-appState.settings.bonusCorePct/100))}</p><small>下方情景对所有资产使用同一假设收益率。</small>`:''}
     <div class="stats">${[-3,0,3].map((offset,i)=>metric(['保守','中性','乐观'][i]+' · '+(sb.coreCagr+offset)+'%',projection(sb.coreCagr+offset))).join('')}</div>
     <small>${sb.years} 年后 · 本期新增投入 ${money((monthly*12+sb.annualBonusUsd)*sb.years)}</small>
   </section>
@@ -1998,13 +2131,20 @@ function navigate(tab, symbol='') {
   window.scrollTo(0,0);
 }
 
+function validPlan(s) {
+  const {coreSymbol='',bonusCorePct,protectedUsd=0,blueMin=1.5,blueMax=2}=s;
+  return typeof coreSymbol==='string' && (!coreSymbol || validSymbol(coreSymbol)) &&
+    (bonusCorePct==null || (Number.isFinite(bonusCorePct) && bonusCorePct>=0 && bonusCorePct<=100)) &&
+    Number.isFinite(protectedUsd) && protectedUsd>=0 && Number.isFinite(blueMin) &&
+    Number.isFinite(blueMax) && blueMin>=1 && blueMin<=blueMax && blueMax<=5;
+}
 function validSymbol(sym) { return /^[A-Z0-9][A-Z0-9.\-]{0,11}$/.test(sym); }
 
 function setPrice(sym, price, origin) {
   if (!(price>0 && Number.isFinite(price))) return;
   const quotes=appState.market.quotes;
   (appState.priceEdits ||= {})[sym]={price,date:getTodayStr(),origin};
-  quotes[sym]={...quotes[sym],name:quotes[sym]?.name || sym,price,quoteDate:getTodayStr(),origin,
+  quotes[sym]={...quotes[sym],name:quotes[sym]?.name || sym,price,quoteDate:getTodayStr(),origin,quotedAt:null,delayLabel:'',
     dayChangePct:null,premarketPrice:null,postmarketPrice:null};
 }
 
@@ -2053,11 +2193,11 @@ function openCompleteCycleModal() {
 }
 
 function openConvertAchModal(summary) {
-  const balances = (appState.cashBalances || []).filter(c => c.status === 'in_transit' && c.amountUsd > 0);
+  const balances = (appState.cashBalances || []).filter(c => c.status === 'in_transit' && c.amountUsd > 0 && c.account!=='Bank');
   if (!balances.length) return;
   const options = balances.map((balance, i) => `<option value="${i}">${escapeHtml(balance.account || '未命名账户')} · ${formatMoney(balance.amountUsd, 'USD')}</option>`).join('');
   const core = summary.holdings.filter(holding => holding.category === 'core' && holding.quantity > 0);
-  const initialSymbol = core.length === 1 ? core[0].symbol : '';
+  const initialSymbol = appState.settings.coreSymbol || (core.length === 1 ? core[0].symbol : '');
   showModal(`
     <h3 class="card-title" style="margin-bottom:8px;">从在途资金记入已成交买入</h3>
     <div class="muted" style="font-size:12px; margin-bottom:12px;">选择真实账户，填写实际标的和成交价。只扣减该笔在途余额。</div>
@@ -2120,11 +2260,11 @@ function openConvertAchModal(summary) {
         fxCnyAtTx: ui.fxInfo.rate
       });
       if (!Object.hasOwn(appState.market.quotes, symbol)) {
-        appState.market.quotes[symbol] = { name: symbol, category: 'core', price, origin: '成交价', quoteDate: getTodayStr() };
+        appState.market.quotes[symbol] = { name: symbol, category: appState.settings.coreSymbol && symbol!==appState.settings.coreSymbol ? 'satellite' : 'core', price, origin: '成交价', quoteDate: getTodayStr() };
       }
       balance.amountUsd = Number((balance.amountUsd - amt).toFixed(2));
       appState.cashBalances = appState.cashBalances.filter(item => item !== balance || item.amountUsd > 0.005);
-      if (appState.monthlyCycle?.todos?.[0]) appState.monthlyCycle.todos[0].done = true;
+      if (!appState.settings.coreSymbol && appState.monthlyCycle?.todos?.[0]) appState.monthlyCycle.todos[0].done = true;
       recordHistoryPoint();
       saveState();
       closeModal();
@@ -2255,7 +2395,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261212-dual',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261212-plan',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
@@ -2272,6 +2412,9 @@ async function bootstrap() {
   prepareOffline();
 
   document.addEventListener('toggle',e=>{
+    if (!e.target.isConnected) return;
+    if (e.target.id==='distributionInfo') ui.divOpen=e.target.open;
+    if (e.target.id==='planSources') ui.sourcesOpen=e.target.open;
     if (e.target.id==='planEstimate') watch.estimateOpen=e.target.open;
   },true);
   get('syncSummary').onclick=()=>{

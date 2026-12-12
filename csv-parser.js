@@ -357,3 +357,39 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
     schwabCashUsd
   };
 }
+
+// 只读取固定的策略字段，不保留说明原文、资金金额、持仓表、备注或文件名。
+export function readPlan(text) {
+  const lines = text.split(/\r?\n/).map(x=>x.replace(/[*\x60]/g,'').trim());
+  const first = re => lines.find(x=>re.test(x)) || '';
+  const headers = lines.filter(x=>/^(?:[#]{1,6})?\s*(?:\d+(?:\.\d+)*[.、]?\s*)?核心仓\s*[：:]/.test(x));
+  if (headers.length!==1) throw new Error('请保留一个核心仓标题。');
+  const core=headers[0];
+  const coreSymbol = core.match(/核心仓\s*[：:]\s*([a-zA-Z][a-zA-Z0-9.-]{0,11})(?:[（( \t]|$)/)?.[1]?.toUpperCase();
+  const targets = lines.filter(x=>/^目标结构\s*[：:]/.test(x));
+  if (targets.length>1) throw new Error('请保留一组配置目标。');
+  const target = targets[0] || '';
+  const second = target.match(/核心仓\s+([A-Za-z][A-Za-z0-9.-]{0,11})(?:[（( \t]|$)/)?.[1]?.toUpperCase();
+  if (!coreSymbol || (second && second!==coreSymbol)) throw new Error('未找到明确且一致的核心仓标题，请手动填写核心代码。');
+  const result = {coreSymbol};
+  const pct = s=>[...s.matchAll(/(\d+(?:\.\d+)?)\s*%/g)].map(m=>Number(m[1]));
+  const parts=pct(target);
+  if (/核心仓.*卫星仓.*(?:防守|防御)/.test(target) && parts.length===3 && parts.reduce((a,b)=>a+b,0)===100) {
+    result.targets={core:parts[0],satellite:parts[1],cash:parts[2]};
+  }
+  const day = Number(first(/执行节奏/).match(/每月\s*(\d{1,2})\s*日/)?.[1]);
+  if (day>=1 && day<=31) result.monthlyDcaDay=day;
+  const bonus = pct(first(/年度奖金分配/));
+  if (bonus.length===2 && bonus[0]+bonus[1]===100) result.bonusCorePct=bonus[0];
+  const cells = label=>lines.find(x=>x.startsWith('|') && x.split('|')[1]?.includes(label))?.split('|') || [];
+  const blue = cells('蓝灯');
+  const [dip, end] = pct(blue[2] || '');
+  const [deep] = pct(cells('紫灯')[2] || '');
+  const [warm,hot]=[...(cells('黄灯')[2] || '').matchAll(/(\d+(?:\.\d+)?)\s*[x×]/gi)].map(m=>Number(m[1]));
+  if (dip>0 && dip<deep && deep===end && deep<=100 && warm>0 && hot>warm) result.rules={dip,deep,warm,hot};
+  const range = (blue[3] || '').match(/(\d+(?:\.\d+)?)\s*[x×]\s*[-~–—至]\s*(\d+(?:\.\d+)?)\s*[x×]/i);
+  if (range && +range[1]>=1 && +range[1]<=+range[2] && +range[2]<=5) {
+    result.blueMin=+range[1]; result.blueMax=+range[2];
+  }
+  return result;
+}

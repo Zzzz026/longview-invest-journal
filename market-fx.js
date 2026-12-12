@@ -1,5 +1,5 @@
 /* 行情、交易所延迟标签及日汇率缓存。 */
-import { deriveHoldings } from './finance.js?v=20261212-dual';
+import { deriveHoldings } from './finance.js?v=20261212-plan';
 
 const FX_CACHE_KEY = 'longview_fx_cache_v1';
 const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
@@ -122,6 +122,11 @@ export async function fetchPublicIndex() {
   }
 }
 
+function validStamp(value) {
+  const n=Number(value);
+  return n>=946684800 && n<4102444800 ? n*1000 : null;
+}
+
 export async function fetchLiveUsMarketData(symbols = []) {
   const requested = [...new Set(symbols
     .map(value => String(value || '').trim().toUpperCase())
@@ -137,18 +142,24 @@ export async function fetchLiveUsMarketData(symbols = []) {
     const response = await fetch(TV_SCAN_URL, {
       method: 'POST', body: JSON.stringify(payload), signal: controller.signal
     });
+    if (response.status===400 && payload.filter && payload.columns.length>stockColumns.length) {
+      return scan({...payload,columns:stockColumns});
+    }
     if (!response.ok) throw new Error('报价请求失败');
     const result = await response.json();
     return Array.isArray(result?.data) ? result.data : [];
   }
 
+  const stockColumns = ['name', 'exchange', 'close', 'change', 'price_52_week_high', 'price_52_week_low',
+    'price_earnings_ttm', 'premarket_close', 'postmarket_close', 'update_mode'];
+  const optionalColumns = ['update_time', 'dividends_ex_date_recent', 'dividends_payment_date_recent',
+    'dividends_amount_recent', 'dividends_ex_date_upcoming', 'dividends_payment_date_upcoming', 'dividends_amount_upcoming'];
   const [tickers, index] = await Promise.allSettled([
     requested.length ? scan({
       filter: [{ left: 'name', operation: 'in_range', right: requested }],
       options: { lang: 'en' },
       markets: ['america'],
-      columns: ['name', 'exchange', 'close', 'change', 'price_52_week_high', 'price_52_week_low',
-        'price_earnings_ttm', 'premarket_close', 'postmarket_close', 'update_mode'],
+      columns: [...stockColumns,...optionalColumns],
       sort: { sortBy: 'market_cap_basic', sortOrder: 'desc' }
     }) : Promise.resolve([]),
     scan(indexRequest)
@@ -157,12 +168,17 @@ export async function fetchLiveUsMarketData(symbols = []) {
 
   const quotes = Object.create(null);
   for (const item of tickers.value || []) {
-    const [name, exchange, price, change, high, low, pe, pre, post, mode] = item?.d || [];
+    const [name, exchange, price, change, high, low, pe, pre, post, mode, stamp, ...events] = item?.d || [];
     const symbol = String(name || '').toUpperCase();
     const close = Number(price);
     if (!requested.includes(symbol) || Object.hasOwn(quotes, symbol) || !Number.isFinite(close) || close <= 0) continue;
     quotes[symbol] = {
       symbol, exchange: exchange || '', price: close,
+      quotedAt: validStamp(stamp),
+      distributions: [0,3].map(i=>({
+        ex: validStamp(events[i]), pay: validStamp(events[i+1]),
+        amount: Number(events[i+2])>0 && Number.isFinite(Number(events[i+2])) ? Number(events[i+2]) : null
+      })).filter(d=>d.ex || d.pay),
       dayChangePct: change == null ? null : Number(Number(change).toFixed(2)),
       high52w: Number(high) || null, low52w: Number(low) || null, peTtm: Number(pe) || null,
       premarketPrice: Number(pre) || null, postmarketPrice: Number(post) || null, updateMode: mode || ''
@@ -217,6 +233,7 @@ export function applyLiveMarketToState(appState, liveData) {
       category: appState.settings?.categories?.[sym] || 'satellite'
     };
     if (!(Number.isFinite(q?.price) && q.price > 0)) continue;
+    if (existing.price>0 && existing.quotedAt && q.quotedAt && q.quotedAt<existing.quotedAt) continue;
     if (liveData.fromCache || liveData.missing?.includes(sym)) {
       if (existing.price > 0) continue;
       existing.origin = '缓存';
@@ -226,6 +243,12 @@ export function applyLiveMarketToState(appState, liveData) {
       existing.quoteDate = liveData.syncedDate;
     }
     existing.price = q.price;
+    existing.quotedAt = q.quotedAt || null;
+    existing.delayLabel = describeDelay([q]);
+    if (q.distributions?.length) {
+      existing.distributions = q.distributions;
+      existing.distributionDate = existing.quoteDate;
+    }
     existing.dayChangePct = Number.isFinite(q.dayChangePct) ? q.dayChangePct : null;
     if (q.high52w) existing.high52w = q.high52w;
     if (q.low52w) existing.low52w = q.low52w;
@@ -270,7 +293,7 @@ export function applyLiveMarketToState(appState, liveData) {
 if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
   const scope = self.registration.scope;
   const prefix = 'longview-shell-' + new URL(scope).pathname + '@';
-  const bucket = prefix + '20261212-dual';
+  const bucket = prefix + '20261212-plan';
   const files = ['index.html','tokens.css','main.css','app.js','portfolio.json','market-fx.js',
     'finance.js','charts.js','csv-parser.js','cloud-sync.js','schwab_positions_sample.csv','schwab_transactions_sample.csv'];
   const allow = new Set(files.map(name=>new URL(name,scope).href));

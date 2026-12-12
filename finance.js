@@ -177,7 +177,7 @@ export function deriveHoldings(state) {
     holdings.push({
       ...h,
       name: q.name || sym,
-      category: state.settings?.categories?.[sym] || q.category || 'satellite',
+      category: sym === state.settings?.coreSymbol ? 'core' : state.settings?.categories?.[sym] || q.category || 'satellite',
       quoted,
       currentPrice,
       dayChangePct: q.dayChangePct ?? null,
@@ -442,4 +442,25 @@ export function indexSignal(sp, rules, today) {
     edges.sort((a,b)=>a.gap-b.gap);
   }
   return { current, high, valid, signal, basis, pe, drawdown, edges, limits };
+}
+
+// 本月现金、过渡持仓和未兑付短债分账展示。已锁定的应急现金不用于测算。
+export function planFunds(state, summary, budget, code) {
+  const s=state.settings;
+  const settled = state.cashBalances.filter(c=>c.status==='settled');
+  const balance = list=>Math.max(0,list.reduce((sum,c)=>sum+Number(c.amountUsd),0));
+  const bank = balance(settled.filter(c=>c.account==='Bank'));
+  const broker = balance(settled.filter(c=>['Schwab','Demo Broker'].includes(c.account)));
+  const protectedUsd = Math.max(0,Number(s.protectedUsd)||0);
+  const spendable = Math.max(0,broker-Math.max(0,protectedUsd-bank));
+  const pool = summary.tbills.reduce((sum,b)=>sum+(b.daysLeft>0 ? b.presentValUsd : 0),0);
+  const primary = s.coreSymbol;
+  const cap = Math.max(0, Number(s.reserveUsd)||0);
+  const room = primary ? Math.min(pool,s.reserveUsd==null ? pool : cap) : Math.min(cap,Math.max(0,spendable-budget));
+  const ratio = code==='red' ? 0 : code==='yellow' ? 0.5 : 1;
+  const base = Math.round(budget*ratio*100)/100;
+  const min = primary ? Number(s.blueMin ?? 1.5) : 1.5;
+  const max = primary ? Number(s.blueMax ?? 2) : 1.5;
+  const tranche = factor=>code==='purple' ? room : code==='blue' ? Math.min(room,Math.max(0,budget*(factor-1))) : 0;
+  return {bank,broker,spendable,protectedUsd,pool,base,defense:budget-base,low:tranche(min),high:tranche(max)};
 }
