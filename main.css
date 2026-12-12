@@ -1014,3 +1014,40 @@ details.card > summary {font-size:15px}
 }
 #syncGuide:not([hidden]) {display:block;margin:6px 0 10px;font-size:12px;overflow-wrap:anywhere}
 .sync-help {margin-top:12px}
+
+/* 常用入口、自动同步与信息中心 */
+.quick-row,.quick-grid,.info-grid,#goalResults {display:grid;gap:10px;min-width:0}
+.quick-row,.info-grid {grid-template-columns:repeat(3,minmax(0,1fr))}
+.quick-grid {grid-template-columns:repeat(2,minmax(0,1fr));margin:16px 0}
+.info-grid {grid-template-columns:repeat(4,minmax(0,1fr));margin:16px 0}
+.quick-row button,.quick-grid button {min-height:44px;padding:8px 6px;justify-content:center}
+.quick-row button[aria-pressed=true],#shortcuts [data-quick] {background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+#sessionLabel:not([hidden]) {display:block;font-size:13px;color:var(--accent);font-weight:600;margin-top:6px}
+.session-panel,.plan-insight {background:var(--accent-bg);padding:14px;border:1px solid var(--accent-border);border-radius:12px;margin-top:14px}
+.session-panel .split,.session-panel .actions {flex-wrap:wrap;margin-bottom:8px}
+.session-panel [hidden],[data-event-list][hidden] {display:none}
+.session-panel .actions {justify-content:flex-start}
+#autoStatus {color:var(--accent)}
+#eventFilter {margin-bottom:12px}
+#infoMarket,.info-grid .metric-mid,#goalResults,#syncPanel {overflow-wrap:anywhere}
+#goalResults {gap:16px}
+#goalResults .card {margin:0;min-width:0}
+.goal-plot {display:block;width:100%;max-width:640px;margin:12px auto;font-family:var(--font-sans)}
+.series-dot {display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:8px}
+.s0 {background:var(--line-invested)}
+.s1 {background:var(--accent)}
+.s2 {background:var(--accent-mid)}
+#manualEntryForm {scroll-margin-top:20px}
+@media(max-width:600px) {
+  .quick-row {gap:8px}
+  .quick-row .btn-outline {font-size:14px;white-space:normal}
+  #goalResults .stats,.info-grid {grid-template-columns:minmax(0,1fr);gap:8px}
+  .info-grid>div,#goalResults .stats>div {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .info-grid .metric-mid {font-size:17px}
+  .modal-backdrop:has(#entrySheet) {align-items:flex-end;padding:0}
+  .modal-card:has(#entrySheet) {width:100%;border-radius:12px 12px 0 0;padding:18px 16px calc(20px + env(safe-area-inset-bottom))}
+  #entrySheet button,.session-panel button,#syncPanel .btn-primary,#syncPanel .btn-outline {min-height:44px}
+  .session-panel button {width:100%}
+  .input-field,.select-field {font-size:16px;scroll-margin-bottom:110px}
+  .menu,.nav-tab,.btn-outline,.btn-primary,.btn-link {touch-action:manipulation}
+}

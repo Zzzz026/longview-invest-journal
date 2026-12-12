@@ -1,6 +1,6 @@
 /* ==========================================================================
    长线手记 · 私有 GitHub Gist 端到端加密跨设备同步 (cloud-sync.js)
-   - 浏览器仅记住 Gist ID 和同步时间；Token 与口令每次操作时输入
+   - 浏览器仅记住 Gist ID 和同步时间；Token 与口令仅在当前页面使用
    - 上传前使用浏览器原生 Web Crypto (PBKDF2-SHA256 + AES-256-GCM) 本地加密
    - 强制创建私有 Gist (public: false)，文件名固定为 longview-ledger.enc.json
    ========================================================================== */
@@ -173,8 +173,8 @@ function gistUrl(id) {
   return 'https://api.github.com/gists/' + id;
 }
 
-async function readSecretGist(id, headers) {
-  const response = await fetch(gistUrl(id), { headers, redirect: 'error', cache: 'no-store' });
+async function readSecretGist(id, headers, signal) {
+  const response = await fetch(gistUrl(id), { headers, signal, redirect: 'error', cache: 'no-store' });
   if (!response.ok) throw new Error(mapGithubError(response.status));
   const data = await response.json();
   if (data.public !== false) throw new Error('该 Gist 是公开列表项，请选择已有的 Secret Gist 或创建新项目。');
@@ -182,20 +182,23 @@ async function readSecretGist(id, headers) {
   return data;
 }
 
-export async function pushLedgerToGist(ledgerObj, { token, gistId, passphrase, lastSyncedAt }) {
+export async function pushLedgerToGist(ledgerObj, { token, gistId, passphrase, lastSyncedAt, expectedContent, guard, signal }) {
   const headers = buildGithubHeaders(token);
   const trimmedId = String(gistId || '').trim();
   const isUpdate = Boolean(trimmedId);
   const url = isUpdate ? gistUrl(trimmedId) : 'https://api.github.com/gists';
-  if (isUpdate) {
-    const existing = await readSecretGist(trimmedId, headers);
-    if (!lastSyncedAt || existing.updated_at !== lastSyncedAt) {
-      throw new Error('该 Gist 已有其他版本。请先导出当前浏览器的账本，再拉取确认后继续。');
-    }
-  }
   const encryptedContent = await encryptLedgerJson(JSON.stringify(ledgerObj), passphrase);
   if (encryptedContent.length > MAX_ENVELOPE_BYTES) throw new Error('加密备份超出同步大小上限，请使用本地 JSON 导出。');
 
+  if (isUpdate) {
+    const existing = await readSecretGist(trimmedId, headers, signal);
+    if (!lastSyncedAt || existing.updated_at !== lastSyncedAt) {
+      throw new Error('该 Gist 已有其他版本。请先导出当前浏览器的账本，再拉取确认后继续。');
+    }
+    if (expectedContent!=null && existing.files[GIST_FILENAME].content!==expectedContent)
+      throw new Error('检测到其他写入，请重新核对两端账本。');
+  }
+  guard?.();
   const body = {
     description: 'Longview Invest Journal Encrypted Ledger (Private)',
     ...(isUpdate ? {} : { public: false }),
@@ -207,6 +210,7 @@ export async function pushLedgerToGist(ledgerObj, { token, gistId, passphrase, l
   };
 
   const response = await fetch(url, {
+    signal,
     method: isUpdate ? 'PATCH' : 'POST',
     headers,
     redirect: 'error',
@@ -220,24 +224,26 @@ export async function pushLedgerToGist(ledgerObj, { token, gistId, passphrase, l
   return {
     gistId: data.id || trimmedId,
     updatedAt: data.updated_at || new Date().toISOString(),
+    content: encryptedContent,
     created: !isUpdate
   };
 }
 
-export async function pullLedgerFromGist({ token, gistId, passphrase }) {
+export async function pullLedgerFromGist({ token, gistId, passphrase, signal }) {
   const headers = buildGithubHeaders(token);
   const trimmedId = String(gistId || '').trim();
   if (!trimmedId) {
     throw new Error('请先填写要拉取的 Gist ID。');
   }
 
-  const data = await readSecretGist(trimmedId, headers);
+  const data = await readSecretGist(trimmedId, headers, signal);
   const file = data.files[GIST_FILENAME];
   if (file.truncated) throw new Error('云端密文超过可读取大小，请使用本地备份。');
   const content = file.content || '';
 
   const plainJson = await decryptLedgerJson(content, passphrase);
   return {
+    content,
     plainJson,
     updatedAt: data.updated_at || new Date().toISOString()
   };

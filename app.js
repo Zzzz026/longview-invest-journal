@@ -12,11 +12,12 @@ import {
   planFunds,
   previewStrategy,
   previewContributions,
+  projectGoal,
   confirmedRound,
   validAccumulation,
   snapshotDrawdown
-} from './finance.js?v=20261213-plan';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-plan';
+} from './finance.js?v=20261213-session';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-session';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -24,14 +25,14 @@ import {
   fetchLiveUsMarketData,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261213-plan';
+} from './market-fx.js?v=20261213-session';
 import {
   loadGistSyncConfig,
   saveGistSyncConfig,
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js';
+} from './cloud-sync.js?v=20261213-session';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
@@ -119,6 +120,7 @@ function saveState() {
     notice();
     return true;
   } catch (_) {
+    if (session) lockSession('保存失败，自动同步已锁定');
     if (!blocked) notice('保存失败。更改仅在本页有效，请先导出备份，再检查本机存储。');
     return false;
   }
@@ -215,7 +217,7 @@ function renderApp(reason) {
 
   // 顶部栏状态同步
   document.querySelectorAll('.nav-tab').forEach(btn => {
-    const chosen = btn.dataset.tab === (['settings','sandbox','income','trial','growth'].includes(ui.tab) ? 'more' : ui.tab);
+    const chosen = btn.dataset.tab === (['settings','sandbox','income','trial','growth','info','wealth'].includes(ui.tab) ? 'more' : ui.tab);
     btn.classList.toggle('active',chosen);
     btn.setAttribute('aria-current',chosen ? 'page' : 'false');
   });
@@ -294,12 +296,20 @@ function renderApp(reason) {
     footerFx.textContent = `汇率 ${ui.fxInfo.rate.toFixed(4)} (${ui.fxInfo.source}) · ${fxDate}`;
   }
 
-  if (reason === 'refresh' && (['import','settings','review','sandbox','trial','growth'].includes(ui.tab) || document.activeElement?.matches('textarea,input,select'))) return;
+  if (reason === 'refresh' && (['import','settings','review','sandbox','trial','growth','wealth'].includes(ui.tab) || document.activeElement?.matches('textarea,input,select'))) return;
   const main = document.getElementById('mainView');
   if (get('btnJumpImport')) get('btnJumpImport').onclick = () => navigate('import');
   if (['review','more','settings'].includes(ui.tab)) {
     main.innerHTML = ui.tab === 'review' ? renderReview(summary) : ui.tab === 'more' ? renderMore() : renderSettings(summary);
     bindTools(summary);
+    return;
+  }
+  if (ui.tab==='info') {
+    main.innerHTML=renderInfo(summary,todayStr);
+    return;
+  }
+  if (ui.tab==='wealth') {
+    if (!get('goalForm')) openWealth(summary);
     return;
   }
   if (ui.tab === 'growth') {
@@ -655,7 +665,9 @@ function renderOverviewTab(s, today) {
     </details>`,
     recent: `<section class="card">${heading('最近记录',nav('review','月度复盘 →'))}${timeline().slice(0,3).map(eventRow).join('') || '<span class="muted">记账后自动生成记录</span>'}</section>`
   };
-  return hero + `<section class="card" id="todayPlan">${todayPlan(s)}</section>` + '<section class="card" id="indexCard">' + renderSignalCard() + '</section>' + primaryCard(s) + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
+  return hero + `<div class="quick-row" id="shortcuts">
+    ${nav('info','信息中心','btn-outline')}<button class="btn-outline" data-quick>＋ 记一笔</button>${nav('wealth','长期规划','btn-outline')}
+  </div><section class="card" id="todayPlan">${todayPlan(s)}</section>` + '<section class="card" id="indexCard">' + renderSignalCard() + '</section>' + primaryCard(s) + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
 }
 
 // 五色卡只保存公开指数的变灯记录。提醒和通知偏好仅作用于本浏览器。
@@ -830,6 +842,7 @@ function renderSignalCard() {
 }
 
 function paintSignal() {
+  if (get('infoMarket')) get('infoMarket').innerHTML=infoMarket();
   const card = get('indexCard');
   if (!card) return;
   const focus = document.activeElement;
@@ -856,7 +869,7 @@ async function toggleDesktopLights() {
 }
 
 async function pollIndex() {
-  if (document.visibilityState !== 'visible' || liveSyncInFlight || watch.loading || !appState || blocked || ui.gistSync.busy) return;
+  if (document.visibilityState !== 'visible' || liveSyncInFlight || watch.loading || !appState || blocked || ui.gistSync.busy || session?.running) return;
   const ledger = appState;
   const sp = ledger.market.sp500;
   const source = sp.indexSource;
@@ -1799,6 +1812,203 @@ function revisionFor(cfg) {
     base?.rows && typeof base.rows==='object' ? base.rows : null;
 }
 
+// 自动同步只在当前页面解锁。凭证不放入 ui、账本、偏好或任何浏览器存储。
+let session=null, autoTimer=0, draftField=null;
+function sessionStatus(text) {
+  const label=get('sessionLabel');
+  label.hidden=!session && !text;
+  label.textContent=text || '';
+  if (session) session.message=text;
+  if (get('autoStatus')) {
+    get('autoStatus').textContent=text || '未解锁';
+    get('autoStart').hidden=!!session;
+    get('autoLock').hidden=!session;
+    get('autoNow').hidden=!session;
+    get('autoNow').disabled=!!session?.running;
+    get('autoNow').textContent=session?.conflict?'核对差异':'立即核对';
+    for (const id of ['btnPullGist','btnPushGist','btnSaveGistCfg','btnClearGistCfg','gistIdInput','gistPassphraseInput','gistTokenInput'])
+      get(id).disabled=!!session || ui.gistSync.busy;
+  }
+}
+
+function lockSession(message='') {
+  clearTimeout(autoTimer);
+  const old=session;
+  session=null;
+  if (old) {
+    old.abort.abort();
+    old.cfg.token=old.cfg.passphrase='';
+    if (pendingChoice) pendingChoice();
+  }
+  for (const id of ['gistTokenInput','gistPassphraseInput']) if (get(id)) get(id).value='';
+  sessionStatus(message);
+}
+
+function queueSession(delay=1800) {
+  if (!session || session.conflict || document.hidden || blocked) return;
+  if (!navigator.onLine) return sessionStatus('离线 · 联网后再核对');
+  clearTimeout(autoTimer);
+  autoTimer=setTimeout(()=>syncSession(),delay);
+}
+
+function hasDraft() {
+  return draftField?.isConnected || !get('modalHost').classList.contains('hidden') ||
+    ui.csvPreview || document.activeElement?.matches('textarea,input,select') ||
+    ['trial','growth','wealth'].includes(ui.tab);
+}
+
+function allowOneWay(base,left,right) {
+  if (!diffCounts(left,right).total) return 'same';
+  if (!base) return 'review';
+  const local=diffCounts(base,left),cloud=diffCounts(base,right);
+  if (local.total && cloud.total) return 'review';
+  const changed=local.total?left:right;
+  // 成交会消耗现金余额行。删除独立业务记录则先让用户复核。
+  const lost=Object.keys(base).filter(k=>!Object.hasOwn(changed,k));
+  if (lost.some(k=>!k.startsWith('cashBalances:'))) return 'review';
+  if (lost.length && !['transactions','capitalFlows','cashBalances','tbills','transfers'].some(group=>
+    Object.keys(changed).some(k=>k.startsWith(group+':') && changed[k]!==base[k]))) return 'review';
+  return local.total?'push':'pull';
+}
+
+function keepRecentQuotes(next,prior) {
+  const sp=prior.market.sp500;
+  if (sp.quotedAt && sp.quotedAt>Number(next.market.sp500.quotedAt||0) && sp.indexSource==='TradingView') {
+    const {forwardEpsConsensus,epsDate}=next.market.sp500;
+    next.market.sp500={...sp,forwardEpsConsensus,epsDate};
+    delete next.market.sp500.forwardPe;
+  }
+  for (const sym of collectLedgerSymbols(next)) {
+    const q=prior.market.quotes[sym],incoming=next.market.quotes[sym];
+    if (q?.price>0 && q.quotedAt && q.quotedAt>Number(incoming?.quotedAt||0) &&
+        !next.priceEdits?.[sym] && !prior.priceEdits?.[sym])
+      next.market.quotes[sym]=structuredClone(q);
+  }
+}
+
+// 每次均先读取并解密 Secret Gist。仅单端变化且基准可信时自动更新。
+async function syncSession(review=false) {
+  const job=session;
+  if (!job || job.running || blocked || document.hidden || ui.gistSync.busy || (job.conflict && !review)) return;
+  if (!navigator.onLine) return sessionStatus('离线 · 联网后再核对');
+  if (liveSyncInFlight || watch.loading) {
+    if (review) return sessionStatus('行情更新中，稍后再核对');
+    return queueSession(2500);
+  }
+  const cfg={...job.cfg,signal:job.abort.signal};
+  if (!review && AbortSignal.any && AbortSignal.timeout)
+    cfg.signal=AbortSignal.any([cfg.signal,AbortSignal.timeout(45000)]);
+  const current=appState,before=storedVersion,initial=JSON.stringify(current);
+  const saved=JSON.stringify(loadGistSyncConfig());
+  const valid=()=>job===session && !blocked && !document.hidden && !ui.gistSync.busy &&
+    current===appState && JSON.stringify(current)===initial && before===storedVersion && localStorage.getItem(STORAGE_STATE_KEY)===before &&
+    saved===JSON.stringify(loadGistSyncConfig());
+  const guard=()=>{
+    if (!valid()) throw new Error('本机已变化');
+    cfg.signal.throwIfAborted?.();
+  };
+  clearTimeout(autoTimer);
+  job.running=true;
+  sessionStatus('本页自动同步 · 正在核对');
+  try {
+    guard();
+    const bound=loadGistSyncConfig();
+    if (bound.gistId!==cfg.gistId) return lockSession('同步配置已变化，请重新解锁');
+    cfg.lastSyncedAt=bound.lastSyncedAt;
+    if (review) {
+      const result=await reconcile(cfg);
+      if (session!==job) return;
+      job.conflict=result.includes('取消');
+      if (!job.conflict) renderApp();
+      return sessionStatus(job.conflict?'已暂停 · 等待核对差异':'已核对 · 本页自动同步中');
+    }
+    const remote=await pullLedgerFromGist(cfg);
+    guard();
+    const cloud=prepareBackup(remote.plainJson),local=portableLedger(current);
+    const [left,right]=await Promise.all([fingerprints(local),fingerprints(cloud)]);
+    guard();
+    const base=revisionFor(cfg);
+    const choice=allowOneWay(base,left,right);
+    if (choice==='review') {
+      job.conflict=true;
+      return sessionStatus('自动同步暂停 · 请核对差异');
+    }
+    if (choice==='pull' && hasDraft()) {
+      job.deferred=true;
+      return sessionStatus('云端有更新 · 离开编辑页后接收');
+    }
+    job.deferred=false;
+    let stamp=remote.updatedAt;
+    if (choice==='push') {
+      const sent=await pushLedgerToGist(local,{...cfg,lastSyncedAt:stamp,expectedContent:remote.content,guard});
+      guard();
+      const check=await pullLedgerFromGist(cfg);
+      guard();
+      if (check.content!==sent.content) {
+        job.conflict=true;
+        return sessionStatus('上传后检测到其他写入 · 请核对差异');
+      }
+      stamp=check.updatedAt;
+    }
+    guard();
+    if (choice!=='same' || !base || stamp!==bound.lastSyncedAt || diffCounts(base,left).total) {
+      const next=choice==='pull'?cloud:local;
+      if (choice==='pull') keepRecentQuotes(next,current);
+      next._localRevision={stamp,rows:choice==='pull'?right:left};
+      storeLedger(next);
+      saveGistSyncConfig({gistId:cfg.gistId,lastSyncedAt:stamp});
+      if (choice==='pull') {
+        appState=next;
+        lastEntry=null;
+        ui.selectedSymbol='';
+        watch.live=false;
+        get('indexNotice').hidden=true;
+        renderApp();
+      } else {
+        current._localRevision=next._localRevision;
+        updatePending();
+      }
+    }
+    job.failures=0;
+    sessionStatus('本页自动同步 · '+({push:'已上传',pull:'已接收',same:'已核对'})[choice]+' '+new Date().toLocaleTimeString('zh-CN',{hour12:false}));
+  } catch (error) {
+    if (session!==job) return;
+    if (blocked) return lockSession('本机已变化，自动同步已锁定');
+    if (!valid()) {
+      sessionStatus('等待核对最新修改');
+      queueSession();
+    } else if (!navigator.onLine || error instanceof TypeError || error.name==='TimeoutError') {
+      sessionStatus('网络不可用 · 稍后重试');
+      queueSession(Math.min(120000,5000*2**Math.min(job.failures++,5)));
+    } else if (/其他版本|其他写入/.test(error.message)) {
+      job.conflict=true;
+      sessionStatus('自动同步暂停 · 云端版本已变，请核对差异');
+    } else {
+      lockSession('自动同步已锁定 · 请核对凭证、云端文件和本机存储');
+    }
+  } finally {
+    job.running=false;
+    if (job===session) sessionStatus(job.message);
+  }
+}
+
+function bindSession(readForm) {
+  sessionStatus(session?.message || get('sessionLabel').textContent);
+  get('autoStart').onclick=()=>{
+    const cfg=readForm();
+    if (blocked || ui.gistSync.busy || session) return;
+    if (!cfg.gistId || cfg.gistId!==loadGistSyncConfig().gistId)
+      return alert('请先核对并绑定已有的加密备份，首次使用可先新建备份。');
+    if (!cfg.token || cfg.passphrase.length<12) return alert('请填写 Token 和至少 12 个字符的加密口令。');
+    session={cfg,abort:new AbortController(),failures:0};
+    get('gistTokenInput').value=get('gistPassphraseInput').value='';
+    sessionStatus('本页自动同步 · 待核对');
+    queueSession(0);
+  };
+  get('autoLock').onclick=()=>lockSession('自动同步已锁定');
+  get('autoNow').onclick=()=>syncSession(!!session?.conflict);
+}
+
 let diffSequence=0;
 async function updatePending() {
   const btn=get('syncSummary');
@@ -1817,6 +2027,10 @@ async function updatePending() {
   try {
     const counts=diffCounts(base,await fingerprints(appState));
     if (seq!==diffSequence) return;
+    if (counts.total && session && !session.running && !session.conflict) {
+      sessionStatus('本机有修改 · 等待上传');
+      queueSession();
+    }
     btn.textContent=counts.total ? `${counts.total} 项修改待上传` : '本机无待上传修改';
     btn.title=describeCounts(counts)+' · 不含行情和自动快照';
     const stamp=get('syncGuide');
@@ -2039,7 +2253,7 @@ async function reconcile(cfg) {
   const before=storedVersion;
   const originalConfig=JSON.stringify(loadGistSyncConfig());
   const guard=()=>{
-    if (JSON.stringify(loadGistSyncConfig())!==originalConfig || blocked || initial!==appState || before!==storedVersion || localStorage.getItem(STORAGE_STATE_KEY)!==before ||
+    if (cfg.signal?.aborted || JSON.stringify(loadGistSyncConfig())!==originalConfig || blocked || initial!==appState || before!==storedVersion || localStorage.getItem(STORAGE_STATE_KEY)!==before ||
         JSON.stringify(snapshot)!==JSON.stringify(portableLedger(appState))) throw new Error('本机有新修改，请重新核对。');
   };
   guard();
@@ -2061,7 +2275,7 @@ async function reconcile(cfg) {
     next=cloud;
   } else if (choice==='merge' || choice==='push') {
     next=choice==='merge' ? prepareBackup(JSON.stringify(merge.result)) : snapshot;
-    const sent=await pushLedgerToGist(portableLedger(next),{...cfg,lastSyncedAt:res.updatedAt});
+    const sent=await pushLedgerToGist(portableLedger(next),{...cfg,lastSyncedAt:res.updatedAt,expectedContent:res.content,guard});
     stamp=sent.updatedAt;
   }
   const rows=await fingerprints(next);
@@ -2188,7 +2402,7 @@ function renderImportTab(summary) {
         </div>
 
         <div class="footnote-box" style="margin-top:14px;">
-          <div style="margin-bottom:8px;">账本保存在当前浏览器。换设备前可以导出备份，或手动使用下方的加密同步。</div>
+          <div style="margin-bottom:8px;">账本保存在当前浏览器。换设备前可以导出备份，或在下方开启本页自动同步。</div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button type="button" class="btn-outline" id="btnImportBackup">导入账本 JSON</button>
             <input type="file" id="backupFile" accept=".json,application/json" hidden />
@@ -2205,24 +2419,24 @@ function renderImportTab(summary) {
       <div class="card-header" style="flex-wrap:wrap;">
         <div>
           <h2 class="card-title">跨设备加密云同步（GitHub Secret Gist）</h2>
-          <span class="card-subtitle">手动上传加密备份。拿到 Gist 链接的人可以看到密文。浏览器只记住 Gist ID 和同步时间。</span>
+          <span class="card-subtitle">手动核对或在本页解锁自动同步。拿到链接的人可以看到密文。同步配置只保存 Gist ID 和同步时间。</span>
         </div>
         <span class="num card-subtitle">${Number.isFinite(Date.parse(gistCfg.lastSyncedAt))?'云端版本时间 · 本地时区 '+esc(new Date(gistCfg.lastSyncedAt).toLocaleString('zh-CN',{hour12:false})):'尚未云端同步'}</span>
       </div>
 
       <details class="sync-help"><summary>电脑和手机怎样同步？</summary>
-        <p>新增记录后，先在改动端点「核对并同步」，核对差异再更新云端。另一端再核对并接收。两边都有修改时先备份，能安全合并才会出现合并选项。</p>
+        <p>未开启自动同步时，先在改动端点「核对并同步」，核对差异再更新云端。另一端再核对并接收。两边都有修改时先备份，能安全合并才会出现合并选项。</p>
         <small>网站版本联网加载。策略模式、单月基础额、已确认收盘与成交标记随账本同步。行情开关、主题和通知按设备分别设置。收入、生活开支试算不会上传。</small>
       </details>
       <p id="pendingDetail" class="muted">核对成功后显示本机编辑数，行情刷新不计入。首次核对请先导出备份。</p>
       <div class="form-grid" style="margin-bottom:12px;">
         <div>
           <label class="field-label" for="gistTokenInput">GitHub Token（仅需 gist 权限）</label>
-          <input type="password" autocomplete="off" class="input-field num" id="gistTokenInput" placeholder="每次同步时输入具有 Gist 权限的 Token" />
+          <input type="password" autocomplete="off" class="input-field num" id="gistTokenInput" placeholder="解锁或手动同步时输入 Token" />
         </div>
         <div>
           <label class="field-label" for="gistPassphraseInput">加密口令（上传至少 12 个字符）</label>
-          <input type="password" autocomplete="off" class="input-field num" id="gistPassphraseInput" placeholder="每次同步时输入同一口令" />
+          <input type="password" autocomplete="off" class="input-field num" id="gistPassphraseInput" placeholder="两端使用同一加密口令" />
         </div>
         <div>
           <label class="field-label" for="gistIdInput">Secret Gist ID（首次上传可留空自动创建）</label>
@@ -2236,6 +2450,14 @@ function renderImportTab(summary) {
         <button type="button" class="btn-primary" id="btnPullGist" ${ui.gistSync.busy ? 'disabled' : ''}>核对并同步</button>
         <button type="button" class="btn-outline" id="btnClearGistCfg" ${ui.gistSync.busy ? 'disabled' : ''}>清除本机同步配置</button>
       </div>
+      <section class="session-panel">
+        <div class="split"><strong>本页自动同步</strong><small id="autoStatus" role="status">未解锁</small></div>
+        <small>先绑定并核对现有备份。输入上方凭证后，两端各解锁一次。仅一端有改动时自动上传或接收。两端改动不一致、删除独立记录或没有共同基准且内容不同时，先暂停核对。请避免同时写入。</small>
+        <div class="actions"><button type="button" class="btn-primary" id="autoStart">开启本页自动同步</button>
+          <button type="button" class="btn-outline" id="autoNow" hidden>立即核对</button>
+          <button type="button" class="btn-link" id="autoLock" hidden>锁定并停止</button></div>
+        <small>凭证只留在此页内存。刷新、关闭、离开网页或遮挡时锁定。离线可记账。回到前台或恢复联网后核对，页面可见时每两分钟复查。请等显示「已上传」再关页。</small>
+      </section>
       <div class="sync-status-line ${gistStatusCls}" id="gistSyncStatus" role="status">${escapeHtml(ui.gistSync.status)}</div>
     </section>
   `;
@@ -2338,6 +2560,9 @@ function bindImportEvents() {
   bindRedemption();
   bindReserve();
   get('manualEntryForm').onsubmit = manualEntry;
+  for (const id of ['meAmount','meQty','mePrice','meFx','face','cashAmount']) if (get(id)) get(id).inputMode='decimal';
+  get('meSymbol').autocapitalize='characters';
+  get('meSymbol').spellcheck=false;
   get('meKind').onchange = () => {
     const kind=value('meKind');
     if (kind==='sell' && value('meSymbol')===appState.settings.coreSymbol) get('meSymbol').value='';
@@ -2369,6 +2594,7 @@ function bindImportEvents() {
     };
   };
 
+  bindSession(readGistForm);
   document.getElementById('btnSaveGistCfg')?.addEventListener('click', () => {
     const cfg = readGistForm();
     if (!/^[a-f0-9]{20,64}$/i.test(cfg.gistId)) return alert('请输入有效的 Gist ID');
@@ -2444,6 +2670,7 @@ function bindImportEvents() {
       if (!backupPrompt(next)) {
         return;
       }
+      if (session) lockSession('导入备份后请重新核对');
       storeLedger(next);
       lastEntry = null;
       watch.live = false;
@@ -2474,6 +2701,7 @@ function bindImportEvents() {
       lastEntry = null;
       ui.csvPreview = null;
       ui.csvError = null;
+      if (session) lockSession('本页自动同步已停止');
       clearWatch();
       localStorage.removeItem('longview_live_quotes_v1');
       appState = structuredClone(baseServerState);
@@ -2590,9 +2818,117 @@ function renderReview(summary) {
   <section class="card">${heading('记录时间线','<small>交易自动收录</small>')}${entries.map(eventRow).join('')||'<p class="muted">这段时间还没有记录</p>'}</section>`;
 }
 
+// 官方日历截至 2026-12-13。仅在用户点击来源时离开本站，不向外部站点发送账本数据。
+function releaseCalendar() {
+  const entries=[['2026-12-15','美国生产者价格 PPI']];
+  for (const [label,days] of [
+    ['美国就业报告',[8,5,5,2,7,4,2,6,3,8,5,3]],
+    ['美国消费者价格 CPI',[13,11,10,13,12,10,14,11,14,14,10,10]],
+    ['美国生产者价格 PPI',[14,12,12,14,13,11,15,10,10,15,12,15]]
+  ]) days.forEach((day,i)=>entries.push(['2027-'+String(i+1).padStart(2,'0')+'-'+String(day).padStart(2,'0'),label]));
+  for (const end of ['01-27','03-17','04-28','06-09','07-28','09-15','10-27','11-17'])
+    entries.push(['2027-'+end,'美联储议息会议末日']);
+  return entries.map(([date,title])=>({date,title,kind:'宏观',detail:title.startsWith('美联储')?'暂定日程':'美东 08:30'}));
+}
+
+function infoDates(summary,today) {
+  const events=releaseCalendar();
+  const cycle=cycleForMonth();
+  if (budgetFor(cycle)>0 && !cycle.completed)
+    events.push({date:cycle.dueDate,title:'本月基础定投',kind:'计划',detail:money(budgetFor(cycle)),keep:true});
+  for (const b of summary.tbills) events.push({date:b.maturityDate,title:'短债兑付 · '+b.cusip,kind:'短债',
+    detail:'面值 '+money(b.faceValueUsd)+(b.daysLeft?'':' · 待核对'),keep:true});
+  for (const h of active(summary)) {
+    const q=appState.market.quotes[h.symbol],seen=new Set();
+    if (!Array.isArray(q?.distributions)) continue;
+    for (const d of q.distributions) for (const [k,name] of [['ex','除息'],['pay','派息']]) {
+      if (!(d?.[k]>0 && d[k]<4102444800000)) continue;
+      const date=new Date(d[k]).toISOString().slice(0,10);
+      if (seen.has(k+date)) continue;
+      seen.add(k+date);
+      events.push({date,title:h.symbol+' · '+name,kind:'分红',
+        detail:d.amount>0?'每份 '+formatMoney(d.amount):'金额待核对'});
+    }
+  }
+  const eastern=marketDate()(Date.now());
+  return events.filter(e=>e.keep || e.date>=(e.kind==='宏观'?eastern:today))
+    .sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+}
+
+function infoMarket() {
+  const m=watchData(),fx=ui.fxInfo,basis=m.basis;
+  const stamp=m.sp.quotedAt?timeLabel(m.sp.quotedAt):m.sp.indexDate || '时间未知';
+  return `${heading('信息中心',nav('overview','返回总览'))}
+    <div class="info-grid">${metric('标普 500',m.valid?points(m.current):'—')}
+      ${metric('距判灯高点',m.valid?formatPct(m.drawdown,2,false):'—')}
+      ${metric('远期估值',m.pe?points(m.pe)+'×':'待更新')}
+      ${metric('美元兑人民币',Number(fx.rate).toFixed(4))}
+    </div>
+    <div class="split line"><strong>${m.signal?.badge || '等待数据'}</strong><small>${!m.valid?'指数暂缺':!m.fresh?'最近快照':closingObservation(m.sp)?'收盘后报价':'盘中参考'} · ${esc(stamp)}</small></div>
+    <small>估值基准 · ${basis.manual?'手动 EPS':'FactSet 周报'} ${esc(basis.date || '无日期')}${basis.valid?'':' · 已失效'}。汇率 · ${esc(fx.source)} ${esc(fx.asOf || '日期未知')}。</small>
+    <div class="actions"><button class="btn-link" data-refresh-info>刷新行情与汇率</button>${nav('trial','对照策略 →')}</div>`;
+}
+
+function renderInfo(summary,today) {
+  const events=infoDates(summary,today);
+  const source=(url,text)=>`<a href="${url}" target="_blank" rel="noopener noreferrer">${text} ↗</a>`;
+  const bls='https://www.bls.gov/',fed='https://www.federalreserve.gov/';
+  const cutoff=marketDate()(Date.now());
+  const latest=(date,next)=>date+(cutoff>=next?' 旧值 · 请核对新发布':' 发布');
+  const macro=(title,val,stamp,url)=>`<div class="split line"><span>${source(url,title)}<small>${stamp}</small></span><strong>${val}</strong></div>`;
+  const calendar=list=>list.map(e=>`<div class="split line"><span>${esc(e.title)}<small>${esc(e.detail)}</small></span>
+    <strong>${esc(e.date)}</strong></div>`).join('')||'<p class="muted">没有已知日程。</p>';
+  const privateEvents=events.filter(e=>e.kind!=='宏观');
+  return `<section id="infoMarket" class="card trial">${infoMarket()}</section>
+    <section class="card trial">
+      ${heading('接下来的安排','<small>按日期排列</small>')}
+      <div class="quick-row" id="eventFilter">${[['all','全部'],['account','账本'],['market','宏观']].map(([k,n])=>`<button class="btn-outline" data-events="${k}" aria-pressed="${(ui.events||'all')===k}">${n}</button>`).join('')}</div>
+      ${['all','account','market'].map(k=>{
+        const list=k==='all'?events:k==='account'?privateEvents:events.filter(e=>e.kind==='宏观');
+        return `<div data-event-list="${k}" ${(ui.events||'all')===k?'':'hidden'}>${calendar(list.slice(0,6))}
+          ${list.length>6?`<details><summary>其余 ${list.length-6} 项</summary>${calendar(list.slice(6))}</details>`:''}</div>`;
+      }).join('')}
+      <small>宏观按美东日历，计划按账本日期。分红只列已有报价提供的事件，日期按数据源时间戳的 UTC 日显示。以发行人公告和实际到账为准。</small>
+      ${!privateEvents.some(e=>e.kind==='分红')?'<small>当前没有可用的未来分红日期，不代表没有分红。</small>':''}
+      <div class="actions">${nav('income','查看税后实收 →')}${nav('import','核对现金和短债 →')}</div>
+    </section>
+    <section class="card trial">
+      ${heading('美国宏观快照','<small>资料核对至 2026-12-13</small>')}
+      ${macro('联邦基金目标区间','4.00% – 4.25%',latest('2026-12-09','2027-01-27'),fed+'newsevents/pressreleases/monetary20261209a.htm')}
+      ${macro('2026 年 11 月 CPI / 核心 CPI 同比','3.7% / 2.9%',latest('2026-12-10','2027-01-13'),bls+'news.release/archives/cpi_12102026.htm')}
+      ${macro('2026 年 11 月失业率','4.0%',latest('2026-12-04','2027-01-08'),bls+'news.release/archives/empsit_12042026.htm')}
+      <small>随网站版本更新。刷新行情不会更新本栏，宏观数据不参与五色判定。日程列至 2027 年末，调整以官方公告为准。</small>
+      <div class="actions">${source(fed+'monetarypolicy/fomccalendars.htm','议息日历')}${source(bls+'schedule/news_release/empsit.htm','就业')}${source(bls+'schedule/news_release/cpi.htm','CPI')}${source(bls+'schedule/news_release/ppi.htm','PPI')}</div>
+    </section>
+    ${primaryCard(summary)}`;
+}
+
+function quickEntry() {
+  showModal(`<div id="entrySheet">${heading('快速记录','<button class="btn-link" id="closeSheet">取消</button>')}
+    <div class="quick-grid">${[['buy','买入'],['deposit','入金'],['sell','卖出'],['withdrawal','出金'],['tbill','短债认购'],['income','股息与利息'],['review','随手记'],['import','完整账本']].map(([key,n])=>`<button type="button" class="btn-outline" data-entry="${key}">${n}</button>`).join('')}</div>
+    <small>先选择类型，核对后再保存。定投完成标记不会新增交易。</small>
+  </div>`,()=>{
+    get('closeSheet').onclick=closeModal;
+    get('entrySheet').onclick=e=>{
+      const k=e.target.closest('[data-entry]')?.dataset.entry;
+      if (!k) return;
+      closeModal();
+      if (k==='income') {navigate('income');openAddDividendModal();return;}
+      if (k==='review') {navigate('review');get('thought').focus();return;}
+      navigate('import');
+      if (k==='import') return;
+      get('meKind').value=k;
+      get('meKind').dispatchEvent(new Event('change'));
+      get('manualEntryForm').scrollIntoView({block:'start'});
+      const id=['deposit','withdrawal'].includes(k)?'meAmount':k==='tbill'?'bondCode':value('meSymbol')?'meQty':'meSymbol';
+      get(id).focus();
+    };
+  });
+}
+
 function renderMore() {
   return `<section class="card">${heading('更多工具')}
-    ${[['settings','偏好与计划','外观、首页、配置目标和五色规则'],['income','股息与利息','税后收入、按月汇总和补录'],['growth','新增资金规划','生活费、核心定投、短债门槛与卫星占比'],['trial','策略试算','对照新旧规则、储备和已用额度'],['sandbox','模拟与测算','复利、压力测试与再平衡'],['import','导入与账本','CSV、备份、行情权限和加密同步']].map(([id,title,desc])=>`<button class="menu" data-go="${id}"><span>${title}<small>${desc}</small></span>→</button>`).join('')}
+    ${[['info','信息中心','指数、估值、汇率、分红与宏观日历'],['wealth','长期财富规划','购买力、目标月投与停投压力测试'],['settings','偏好与计划','外观、首页、配置目标和五色规则'],['income','股息与利息','税后收入、按月汇总和补录'],['growth','新增资金规划','生活费、核心定投、短债门槛与卫星占比'],['trial','策略试算','对照新旧规则、储备和已用额度'],['sandbox','模拟与测算','复利、压力测试与再平衡'],['import','导入与账本','CSV、备份、行情权限和加密同步']].map(([id,title,desc])=>`<button class="menu" data-go="${id}"><span>${title}<small>${desc}</small></span>→</button>`).join('')}
   </section>`;
 }
 
@@ -2671,6 +3007,100 @@ function bindTools(summary) {
     saveState();
     navigate('overview');
   });
+}
+
+function goalChart(series,goal) {
+  const top=Math.max(1,goal,...series.flatMap(r=>r.points.map(p=>p.real)));
+  const span=series[0].year;
+  const x=n=>12+n*336/span,y=v=>146-v*130/top;
+  return `<svg class="goal-plot" viewBox="0 0 360 174" role="img" aria-label="三种收益假设下的逐年购买力。虚线为目标。">
+    ${[0,.25,.5,.75,1].map(k=>`<path d="M12 ${y(k*top)}H348" stroke="var(--border)"/>`).join('')}
+    ${goal?`<path d="M12 ${y(goal)}H348" stroke="var(--text-2)" stroke-dasharray="4 4"/>`:''}
+    ${series.map((r,i)=>`<polyline points="${r.points.map(p=>x(p.year)+','+y(p.real)).join(' ')}"
+      fill="none" stroke="${['var(--line-invested)','var(--accent)','var(--accent-mid)'][i]}" stroke-width="${i===1?2.5:1.5}"/>`).join('')}
+    ${[0,...(span>1?[Math.round(span/2)]:[]),span].map(n=>`<text x="${x(n)}" y="167" font-size="12" fill="var(--text-2)" text-anchor="${!n?'start':n===span?'end':'middle'}">${!n?'现在':'第 '+n+' 年'}</text>`).join('')}
+  </svg>`;
+}
+
+function openWealth(summary) {
+  const s=appState.settings,fx=summary.fx;
+  const start=previewContributions(summary,s,{savings:0}).net;
+  let unit=ui.currency;
+  const factor=()=>unit==='USD'?1:fx;
+  const fieldN=(k,label,v,attrs='min="0" max="1000000000000"')=>field('goal'+k,label,v,'number',attrs);
+  const amt=(k,label,usd)=>fieldN(k,label,usd?Number((usd*factor()).toFixed(2)):'');
+  const root=get('mainView');
+  root.innerHTML=`<section class="card trial">
+    ${heading('长期财富规划',nav('overview','返回总览'))}
+    <small>按今天的购买力计算。输入只在本页使用，离开即清空。汇率 ${fx.toFixed(4)} · ${esc(ui.fxInfo.source)}。</small>
+    <form id="goalForm" autocomplete="off">
+    <div class="form-grid">
+      <label><span class="field-label">全部金额单位</span><select id="goalUnit" class="select-field"><option value="USD">美元</option><option value="CNY">人民币</option></select></label>
+      ${amt('Capital','起始资产 · 已剔除在途和应急金',start)}
+      ${amt('Monthly','每月可投入 · 默认常规计划',s.monthlyDcaAmountUsd)}
+      ${fieldN('Years','规划年数',15,'min="1" max="60" required')}
+      ${amt('Target','目标资产 · 今天的购买力',s.goalUsd)}
+      ${amt('Spend','每年希望覆盖的生活支出',0)}
+    </div>
+    <small>填写年度支出后，按支出和提取率反推目标。两项都填时采用较高值。请先留足生活资金。</small>
+    <details><summary>调整收益、通胀、奖金与停投期</summary>
+      <div class="form-grid">
+        ${fieldN('Rate','假设年化收益 %',5,'min="-48" max="48" required')}
+        ${fieldN('Inflation','假设年通胀 %',2,'min="0" max="20" required')}
+        ${fieldN('Draw','假设年提取率 %',3,'min="0.1" max="20" required')}
+        ${amt('Annual','年末追加金额',0)}${fieldN('Pause','起步时停投月数',0,'min="0" max="720" required')}
+        ${amt('Reserve','另留近期用款 · 不再投资',0)}
+      </div>
+    </details>
+    <div class="actions"><button type="button" class="btn-link" id="goalReset">重读账本</button>${nav('growth','规划本月结余 →')}</div>
+    </form>
+  </section><div id="goalResults" aria-live="polite"></div>`;
+  const form=get('goalForm');
+  get('goalUnit').value=unit;
+  form.onsubmit=e=>e.preventDefault();
+  get('goalReset').onclick=()=>openWealth(computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr()));
+  const update=()=>{
+    if (value('goalUnit')!==unit) {
+      const old=factor();
+      unit=value('goalUnit');
+      for (const k of ['Capital','Monthly','Target','Spend','Annual','Reserve']) {
+        const el=get('goal'+k);
+        if (el.value) el.value=Number((+el.value*factor()/old).toFixed(2));
+      }
+    }
+    const out=get('goalResults'),cash=n=>formatMoney(n,unit);
+    const v=k=>num('goal'+k);
+    const target=Math.max(v('Target'),v('Spend')*100/v('Draw'));
+    const o={capital:v('Capital')-v('Reserve'),monthly:v('Monthly'),annual:v('Annual'),years:v('Years'),inflation:v('Inflation'),pause:v('Pause'),target};
+    const list=[-2,0,2].map(delta=>projectGoal({...o,rate:v('Rate')+delta}));
+    if (!form.checkValidity() || list.some(r=>!r)) {
+      out.innerHTML='<p class="warn-text">请核对金额和假设。规划年数、停投月数用整数，停投不能超过全期，另留款不能超过起始资产。</p>';return;
+    }
+    const mid=list[1],gap=target-mid.real;
+    const scenario=(r,i)=>`<div class="split line"><span><i class="series-dot s${i}"></i>${Number(r.rate.toFixed(2))}% 年化<small>${!target?'未设目标':r.hit==null?'期内未达目标':r.hit?'第 '+r.hit+' 年末首次达标':'当前已达标'}</small></span><strong>${cash(r.real)}</strong></div>`;
+    const row=(k,t)=>`<div class="split line"><span>${k}</span><strong>${t}</strong></div>`;
+    const stage=!o.capital?'起步准备':!target?'设定目标':o.capital>=target?'复核保全需求':gap>0?'积累本金':'长期增长';
+    out.innerHTML=`<section class="card trial">
+      ${heading('第 '+o.years+' 年末 · '+unit,'<small>中间情景</small>')}
+      <div class="stats">${metric('折合今天购买力',cash(mid.real))}${metric('目标资产',target?cash(target):'待输入')}${metric('达标所需月投',target?mid.required==null?'无投入月份':cash(mid.required):'待输入')}</div>
+      <p class="plan-insight"><strong>${stage}</strong>　${!target?'设定目标或年支出后，可以反推每月需要投入多少。':gap>0?
+        '预计还差 '+cash(gap)+'。'+(mid.required!=null?'每个可投入月份约需增加 '+cash(Math.max(0,mid.required-o.monthly))+'，也可延长年限。':'请缩短停投期或延长年限。'):
+        '中间情景达到期末目标。先核对低收益情景和近期支出，再决定是否调整风险。'}</p>
+      ${row('期末名义资产',cash(mid.nominal))}${row('起始资产与后续投入合计',cash(mid.principal))}
+      ${row('按假设提取率折合每月购买力',cash(mid.real*v('Draw')/1200))}
+      <small>提取率只用于换算预算，不代表能持续提取。年限、收益和通胀均为假设。</small>
+    </section>
+    <section class="card trial">
+      ${heading('购买力路径','<small>中间情景上下各 2 个百分点</small>')}
+      ${goalChart(list,target)}${list.map(scenario).join('')}
+      <small>按固定收益率逐月复利，月末投入、年末追加。停投期内两者均暂停，已有资产继续计息。未计税费、汇率变动、实际市场波动或提款。虚线为目标。</small>
+      <details><summary>查看中间情景逐年结果</summary>
+        ${mid.points.map(p=>row(p.year?'第 '+p.year+' 年':'现在',cash(p.real))).join('')}
+      </details>
+    </section>`;
+  };
+  form.oninput=update;
+  update();
 }
 
 function openGrowth(summary) {
@@ -2994,6 +3424,7 @@ function bindSandboxEvents() {
 
 function navigate(tab, symbol='') {
   ui.tab=tab;
+  if (session?.deferred) queueSession(350);
   ui.selectedSymbol=symbol;
   ui.showHomeChart=false;
   renderApp();
@@ -3264,7 +3695,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-plan',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-session',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
@@ -3278,10 +3709,23 @@ async function bootstrap() {
   loadPrefs();
   loadWatch();
   await loadInitialState();
+  window.addEventListener('pagehide',()=>lockSession());
+  window.addEventListener('online',()=>queueSession(700));
+  window.addEventListener('focus',()=>queueSession(900));
+  document.addEventListener('input',e=>{
+    if (e.target.closest('#mainView') && !e.target.closest('#syncPanel')) draftField=e.target;
+  });
+  document.addEventListener('visibilitychange',()=>{
+    if (!document.hidden) queueSession(900);
+    else clearTimeout(autoTimer);
+  });
+  setInterval(()=>queueSession(400),120000);
   window.addEventListener('storage',e=>{
+    if (session && e.key==='longview_gist_sync_v1') lockSession('其他页面修改了同步配置，请重新解锁');
     if ((e.key!==STORAGE_STATE_KEY && e.key!==null) || e.storageArea!==localStorage) return;
     if (localStorage.getItem(STORAGE_STATE_KEY)===storedVersion) return;
     blocked=true;
+    if (session) lockSession();
     notice('其他页面已更新本机账本，当前页已暂停写入。请先保留未保存的内容，再刷新核对。');
     if (pendingChoice) pendingChoice();
     updatePending();
@@ -3299,6 +3743,15 @@ async function bootstrap() {
     get('syncPanel')?.scrollIntoView({block:'start'});
   };
   document.addEventListener('click', e=>{
+    if (e.target.closest('[data-quick]')) return quickEntry();
+    if (e.target.closest('[data-refresh-info]')) return runLiveSync(true);
+    const filter=e.target.closest('[data-events]');
+    if (filter) {
+      ui.events=filter.dataset.events;
+      document.querySelectorAll('[data-events]').forEach(b=>b.setAttribute('aria-pressed',String(b===filter)));
+      document.querySelectorAll('[data-event-list]').forEach(el=>el.hidden=el.dataset.eventList!==ui.events);
+      return;
+    }
     if (e.target.closest('[data-phase]')) return phaseSetup();
     if (e.target.closest('[data-round]')) return openRound();
     if (e.target.closest('#lightExpand')) {
@@ -3330,6 +3783,7 @@ async function bootstrap() {
   document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeModal(); });
   get('btnMask').onclick=()=>{
     const masked = !get('workspace').hidden;
+    if (masked) lockSession();
     get('workspace').hidden = masked;
     get('privacyCover').hidden = !masked;
     get('btnMask').textContent = masked?'显示':'遮挡';
@@ -3385,7 +3839,7 @@ async function bootstrap() {
 
 let liveSyncInFlight = false;
 async function runLiveSync(forceFx) {
-  if (liveSyncInFlight || !appState || ui.gistSync.busy) return;
+  if (liveSyncInFlight || !appState || ui.gistSync.busy || session?.running) return;
   if (!forceFx && document.activeElement?.matches('#gistTokenInput, #gistPassphraseInput, #gistIdInput')) return;
   liveSyncInFlight = true;
   const ledgerAtStart = appState;

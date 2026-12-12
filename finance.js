@@ -625,3 +625,29 @@ export function snapshotDrawdown(snapshots) {
   }
   return count>=2 ? {draw:100*(1-nav/peak),count,date:last.date} : null;
 }
+
+// 以今天的购买力比较目标。金额采用同一币种，月末投入，年末追加，停投期不借款。
+export function projectGoal({capital,monthly,annual,years,rate,inflation,pause,target}) {
+  if (![capital,monthly,annual,years,rate,inflation,pause,target].every(Number.isFinite) ||
+      !Number.isInteger(years) || years<1 || years>60 || !Number.isInteger(pause) ||
+      pause<0 || pause>years*12 || Math.min(capital,monthly,annual,target)<0 ||
+      rate< -50 || rate>50 || inflation<0 || inflation>20) return null;
+  const growth=Math.pow(1+rate/100,1/12);
+  const points=[{year:0,real:capital,nominal:capital,principal:capital}];
+  let fixed=capital,factor=0,principal=capital,hit=target && capital>=target?0:null;
+  for (let m=1;m<=years*12;m++) {
+    const active=m>pause;
+    const bonus=active && m%12===0 ? annual : 0;
+    fixed=fixed*growth+bonus;
+    factor=factor*growth+(active?1:0);
+    principal+=bonus+(active?monthly:0);
+    if (m%12) continue;
+    const year=m/12,nominal=fixed+monthly*factor;
+    const real=nominal/Math.pow(1+inflation/100,year);
+    points.push({year,real,nominal,principal});
+    if (target && hit==null && real>=target-1e-8) hit=year;
+  }
+  const need=target*Math.pow(1+inflation/100,years)-fixed;
+  const required=!target?null:need<=1e-8?0:factor?Math.ceil(100*need/factor-1e-8)/100:null;
+  return {...points.at(-1),points,required,hit,rate};
+}
