@@ -922,3 +922,12 @@ details.card > summary {font-size:15px}
   .index-grid .metric-mid {font-size:17px}
   .light-tools button {min-height:36px}
 }
+
+.sync-tools {margin:8px 0 0;flex-wrap:wrap}
+#syncPanel {scroll-margin-top:12px}
+#syncSummary {text-align:left}
+#syncSummary, #offlineStatus {font-size:12px}
+#closeOnly {accent-color:var(--accent);width:18px;height:18px}
+#planEstimate {margin-top:14px}
+#funds select {min-width:0;max-width:100%}
+#syncPanel .actions {flex-wrap:wrap}

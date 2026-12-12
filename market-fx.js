@@ -1,5 +1,5 @@
 /* 行情、交易所延迟标签及日汇率缓存。 */
-import { deriveHoldings } from './finance.js?v=20261212-signal';
+import { deriveHoldings } from './finance.js?v=20261212-dual';
 
 const FX_CACHE_KEY = 'longview_fx_cache_v1';
 const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
@@ -90,7 +90,7 @@ export function collectLedgerSymbols(appState) {
 
 const indexRequest = {
   symbols: { tickers: ['SP:SPX'] },
-  columns: ['name', 'close', 'change', 'price_52_week_high', 'price_52_week_low', 'update_mode', 'update_time']
+  columns: ['name', 'close', 'change', 'price_52_week_high', 'price_52_week_low', 'update_mode', 'update_time', 'current_session', 'time']
 };
 
 function parseIndex(rows) {
@@ -101,6 +101,7 @@ function parseIndex(rows) {
   return {
     current, high52w, low52w: Number(row[4]) || null, updateMode: row[5] || '',
     dayChangePct: row[2] == null ? null : Number(row[2]),
+    session: row[7] || '', sessionStart: Number(row[8])*1000 || null,
     quotedAt: Number(row[6]) * 1000 || null
   };
 }
@@ -240,6 +241,8 @@ export function applyLiveMarketToState(appState, liveData) {
     const incoming = liveData.sp500;
     if (incoming.quotedAt && sp.quotedAt && incoming.quotedAt < sp.quotedAt) return changed;
     sp.quotedAt = incoming.quotedAt || null;
+    sp.session = incoming.session || '';
+    sp.sessionStart = incoming.sessionStart || null;
     sp.updateMode = incoming.updateMode || '';
     sp.indexSource = 'TradingView';
     sp.current = incoming.current;
@@ -261,4 +264,52 @@ export function applyLiveMarketToState(appState, liveData) {
     appState.market.asOf = liveData.syncedDate;
   }
   return changed;
+}
+
+// 同一模块也用作当前站点目录下的离线工作线程。仅处理固定公开文件的 GET 请求。
+if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
+  const scope = self.registration.scope;
+  const prefix = 'longview-shell-' + new URL(scope).pathname + '@';
+  const bucket = prefix + '20261212-dual';
+  const files = ['index.html','tokens.css','main.css','app.js','portfolio.json','market-fx.js',
+    'finance.js','charts.js','csv-parser.js','cloud-sync.js','schwab_positions_sample.csv','schwab_transactions_sample.csv'];
+  const allow = new Set(files.map(name=>new URL(name,scope).href));
+  self.addEventListener('install',event=>{
+    event.waitUntil((async()=>{
+      const cache=await caches.open(bucket);
+      await cache.addAll([...allow].map(url=>new Request(url,{cache:'reload',credentials:'omit'})));
+      await self.skipWaiting();
+    })());
+  });
+  self.addEventListener('activate',event=>{
+    event.waitUntil((async()=>{
+      for (const key of await caches.keys()) if (key.startsWith(prefix) && key!==bucket) await caches.delete(key);
+      await self.clients.claim();
+    })());
+  });
+  self.addEventListener('fetch',event=>{
+    const req=event.request;
+    if (req.method!=='GET') return;
+    const url=new URL(req.url);
+    if (url.origin!==self.location.origin) return;
+    const bare=url.origin+url.pathname;
+    const key=bare===scope ? scope+'index.html' : bare;
+    if (!allow.has(key)) return;
+    const response=(async()=>{
+      try {
+        const remote=await fetch(req);
+        if (remote.ok && !remote.redirected) return {remote,copy:remote.clone()};
+        if (remote.status<500) return {remote};
+      } catch (_) {}
+      const cache=await caches.open(bucket);
+      return {remote:await cache.match(key) || Response.error()};
+    })();
+    event.respondWith(response.then(data=>data.remote));
+    event.waitUntil(response.then(async({copy})=>{
+      if (copy && (!url.search || /^\?v=[a-z0-9-]+$/i.test(url.search))) {
+        const cache=await caches.open(bucket);
+        await cache.put(key,copy);
+      }
+    }).catch(()=>{}));
+  });
 }

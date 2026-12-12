@@ -9,7 +9,7 @@ import {
   formatQty,
   computePortfolioSummary,
   indexSignal
-} from './finance.js?v=20261212-signal';
+} from './finance.js?v=20261212-dual';
 import { parseSchwabCsvPreview } from './csv-parser.js';
 import {
   getLocalDateStr,
@@ -18,7 +18,7 @@ import {
   fetchLiveUsMarketData,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261212-signal';
+} from './market-fx.js?v=20261212-dual';
 import {
   loadGistSyncConfig,
   saveGistSyncConfig,
@@ -76,7 +76,7 @@ function savePrefs() {
       currency: ui.currency,
       mode: ui.mode,
       accent: ui.accent,
-      nearPct: watch.near, desktopLights: watch.desktop,
+      nearPct: watch.near, desktopLights: watch.desktop, closeOnly:watch.closeOnly,
       allowHoldingSymbolRequests: ui.liveHoldingsQuotes
     }));
   } catch (_) { notice('偏好未保存，请检查浏览器存储权限。'); }
@@ -164,7 +164,8 @@ function prepareBackup(json) {
       || !['asOf', 'fxAsOf'].every(key => typeof next.market[key] === 'string')) {
     throw new Error('账本结尾或设置不完整，请保留原文件并重新导出。');
   }
-  if ((next.journal != null && (!Array.isArray(next.journal) || !next.journal.every(isRecord))) ||
+  if ((next.transfers != null && (!Array.isArray(next.transfers) || !next.transfers.every(isRecord))) ||
+      (next.journal != null && (!Array.isArray(next.journal) || !next.journal.every(isRecord))) ||
       (next.planLog != null && !isRecord(next.planLog)) ||
       (next.settings.categories != null && !isRecord(next.settings.categories)) ||
       (next.settings.rules != null && !isRecord(next.settings.rules))) throw new Error('请核对手记和配置格式');
@@ -193,6 +194,7 @@ function escapeHtml(str) {
    ========================================================================== */
 function renderApp(reason) {
   if (!appState) return;
+  updatePending();
   const todayStr = getTodayStr();
   const summary = computePortfolioSummary(appState, ui.fxInfo.rate, todayStr);
 
@@ -433,6 +435,7 @@ function loadWatch() {
     const config = JSON.parse(localStorage.getItem(STORAGE_PREFS_KEY) || '{}');
     if ([0,0.25,0.5,1,2].includes(config.nearPct)) watch.near = config.nearPct;
     watch.desktop = config.desktopLights === true;
+    watch.closeOnly = config.closeOnly === true;
   } catch (_) {}
 }
 
@@ -443,6 +446,16 @@ function readChanges() {
     if (Array.isArray(saved?.rows)) return saved;
   } catch (_) {}
   return watch.memory || {rows:[]};
+}
+
+// 只有同一交易日的盘后报价才作收盘观察，不用设备所在时区推断。
+function closingObservation(sp) {
+  if (sp.session!=='out_of_session' || !sp.sessionStart || !sp.quotedAt ||
+      sp.quotedAt < sp.sessionStart || sp.indexSource!=='TradingView') return false;
+  const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hourCycle:'h23'});
+  const fields=t=>Object.fromEntries(fmt.formatToParts(t).map(x=>[x.type,x.value]));
+  const start=fields(sp.sessionStart), quote=fields(sp.quotedAt);
+  return ['year','month','day'].every(k=>start[k]===quote[k]) && Number(quote.hour)>=13;
 }
 
 function watchData() {
@@ -483,9 +496,11 @@ function trackLight() {
   const banner = get('indexNotice');
   if (!fresh || !signal || (!near && banner.dataset.kind === 'near')) banner.hidden = true;
   if (!signal || !fresh || document.visibilityState !== 'visible' || blocked) return;
+  const closing = closingObservation(sp);
+  if (watch.closeOnly && !closing) { banner.hidden=true;return; }
   const state = readChanges();
   // 改规则、手填基准后重新建立对照，避免把参数修改当成行情异动。
-  const ruleKey = JSON.stringify([limits,basis.manual,basis.date,basis.eps]);
+  const ruleKey = JSON.stringify([limits,basis.manual,basis.date,basis.eps,!!watch.closeOnly]);
   const prior = state.ruleKey === ruleKey ? state.last : null;
   if (prior && prior.time > sp.quotedAt) return;
   const changed = prior && prior.code !== signal.code;
@@ -497,7 +512,7 @@ function trackLight() {
     const reason = ['blue','purple'].includes(signal.code) || ['blue','purple'].includes(prior.code)
       ? '回撤 '+formatPct(drawdown,2,false) : '远期 PE '+points(pe)+'×';
     message = `${prior.badge} → ${signal.badge} · ${points(current)} 点 · ${reason}`;
-    state.rows.unshift({ time:sp.quotedAt, from:prior.badge, to:signal.badge, current, reason });
+    state.rows.unshift({ closing, time:sp.quotedAt, from:prior.badge, to:signal.badge, current, reason });
     state.rows = state.rows.slice(0,60);
   } else if (near && prior?.nearCode !== nearCode && (prior || !state.last)) {
     message = `${signal.badge} · 距${edges[0].to.badge}线 ${points(edges[0].gap)} 点（${formatPct(edges[0].pct,2,false)}）`;
@@ -508,7 +523,7 @@ function trackLight() {
   catch (_) { watch.unsaved = true; watch.hint = '提醒记录仅保留在当前页面。'; }
   if (message) {
     banner.dataset.kind = changed ? 'change' : 'near';
-    notifyLight(timeLabel(sp.quotedAt) + ' · ' + message);
+    notifyLight((closing?'收盘观察 · ':'') + timeLabel(sp.quotedAt) + ' · ' + message);
   } else if (!prior) banner.hidden = true;
 }
 
@@ -524,6 +539,7 @@ function renderSignalCard() {
   const reason = !valid ? '没有有效点位或高点，暂不判灯。' :
     !basis.valid ? '估值基准已过期，暂只判断蓝灯和紫灯。请更新指标。' :
     basis.manual ? '本机手填 EPS · '+esc(basis.date || '日期未记录') : 'FactSet 周报估算 · '+basis.date;
+  const closeText = closingObservation(sp) ? '收盘后报价' : sp.session==='market'?'盘中报价':'未确认收盘';
   const edge = edges[0];
   const records = readChanges().rows;
   const boundary = edge ? `<div class="light-edge ${near?'approaching':''}">
@@ -540,9 +556,11 @@ function renderSignalCard() {
     ${metric('估算远期 PE',pe ? points(pe)+'×' : '—')}
   </div>
   ${boundary}
+  <small>${closeText} · ${watch.closeOnly?'仅收盘确认时提醒':'盘中与收盘均提醒'}</small>
   ${signal ? `<p class="discipline">${fresh?'当前纪律':'规则参考'} · ${signal.actionRule}</p>` : ''}
   <small>${source} · ${esc(sp.quotedAt ? timeLabel(sp.quotedAt) : sp.indexDate || '时间未知')}${sp.indexSource==='TradingView'?' · '+mode:''}</small>
   <small class="${!basis.valid?'warn-text':''}">${reason}</small>
+  ${planEstimate({signal,fresh})}
   <div class="split light-tools">
     <button class="btn-link" id="lightExpand" aria-expanded="${watch.open}">计算依据与提醒 ${watch.open?'▴':'▾'}</button>
     <button class="btn-link" id="btnEditSpEps">更新指标</button>
@@ -552,12 +570,14 @@ function renderSignalCard() {
     ${limits ? `<p>紫灯 ≥ ${limits.deep}% 回撤 · 蓝灯 ≥ ${limits.dip}% 回撤。其余按远期 PE 判断，超过 ${limits.hot}× 为红灯，达到 ${limits.warm}× 为黄灯，否则为绿灯。${nav('settings','调整规则')}</p>` : ''}
     <p>远期 PE = 指数 ÷ 未来 12 个月 EPS。${basis.manual ? '本机手填优先。确认后有效 90 天，清空后恢复周报估算。' : '用周报同期指数和公布的 PE 反推 EPS，存在舍入误差。报告超过 14 天需更新。'}${basis.eps ? ' 本次 EPS ≈ '+points(basis.eps)+'。' : ''}</p>
     ${edges.map(e=>`<div class="split line"><span>${e.to.badge} · ${e.up?'上行':'下行'}${e.inclusive?'达到':'越过'}</span><strong>${points(e.level)} 点</strong></div>`).join('')}
+    <label class="split line">仅收盘确认时提醒<input type="checkbox" id="closeOnly" ${watch.closeOnly?"checked":""}></label>
+    <small>依行情源的时段与美东报价时间判断。开启后盘中只展示，比较本机两次有效收盘观察，未打开时不补发。</small>
     <label class="split line">临界提醒<select class="select-field period" id="nearPct">${[0,0.25,0.5,1,2].map(n=>`<option value="${n}" ${watch.near===n?'selected':''}>${n?'距离 ≤ '+n+'%':'关闭临界提醒'}</option>`).join('')}</select></label>
     <div class="split line">变灯站内提醒已开启<button id="desktopLights" class="btn-outline">${enabledDesktop()?'关闭':'开启'}桌面通知</button></div>
     <small>页面可见时每分钟检查指数。离线、手动录入或报价超出标注延迟 30 分钟以上时暂停提醒。关闭页面后不推送。</small>
     <small role="status">${esc(watch.hint)}</small>
     <h3 class="card-title">本机变灯记录 · ${records.length}</h3>
-    ${records.map(t=>`<div class="split line"><span>${esc(t?.from)} → ${esc(t?.to)}<small>${timeLabel(t?.time)} · ${esc(t?.reason)}</small></span><strong>${points(t?.current)}</strong></div>`).join('') || '<small>从首次有效报价开始对比，仅记录本机观察到的变化，最多 60 条。</small>'}
+    ${records.map(t=>`<div class="split line"><span>${esc(t?.from)} → ${esc(t?.to)}<small>${timeLabel(t?.time)} · ${t?.closing?'收盘观察 · ':''}${esc(t?.reason)}</small></span><strong>${points(t?.current)}</strong></div>`).join('') || '<small>从首次有效报价开始对比，仅记录本机观察到的变化，最多 60 条。</small>'}
   </div>` : ''}`;
 }
 
@@ -586,7 +606,7 @@ async function toggleDesktopLights() {
 }
 
 async function pollIndex() {
-  if (document.visibilityState !== 'visible' || liveSyncInFlight || watch.loading || !appState || blocked) return;
+  if (document.visibilityState !== 'visible' || liveSyncInFlight || watch.loading || !appState || blocked || ui.gistSync.busy) return;
   const ledger = appState;
   const sp = ledger.market.sp500;
   const source = sp.indexSource;
@@ -839,6 +859,7 @@ function bindDetailEvents() {
       if (!appState.notes) appState.notes = {};
       appState.notes[ui.selectedSymbol] = noteInput.value;
       const stored = saveState();
+      updatePending();
       const hint = document.getElementById('noteSaveHint');
       if (hint) hint.textContent = stored ? '已保存 ✓' : '未保存，请导出';
     });
@@ -962,6 +983,7 @@ function rememberEntry() {
     capitalFlows: appState.capitalFlows.length,
     tbills: appState.tbills.length,
     dividends: appState.dividends.length,
+    transfers:(appState.transfers || []).length,
     cashBalances: structuredClone(appState.cashBalances),
     historySnapshots: structuredClone(appState.historySnapshots)
   };
@@ -970,6 +992,7 @@ function rememberEntry() {
 function undoEntry() {
   if (!lastEntry || !confirm('撤销刚才的手动记录，并恢复对应的现金余额？')) return;
   for (const key of ['transactions','capitalFlows','tbills','dividends']) appState[key].length = lastEntry[key];
+  if (appState.transfers) appState.transfers.length=lastEntry.transfers;
   appState.cashBalances = lastEntry.cashBalances;
   appState.historySnapshots = lastEntry.historySnapshots;
   lastEntry = null;
@@ -1007,6 +1030,89 @@ function agenda(key) {
   const list = rows.filter(r=>String(r.date).startsWith(key)).sort((a,b)=>a.date.localeCompare(b.date));
   return list.length ? `<details class="card"><summary>投资日历 · ${list.length} 项</summary>${list.map(eventRow).join('')}</details>` : '';
 }
+function fundingPanel(summary) {
+  const bank=appState.cashBalances.filter(c=>c.status==='settled' && c.account==='Bank').reduce((n,c)=>n+Number(c.amountUsd),0);
+  const broker=appState.cashBalances.filter(c=>c.status==='settled' && ['Schwab','Demo Broker'].includes(c.account)).reduce((n,c)=>n+Number(c.amountUsd),0);
+  const list=appState.cashBalances.map((c,i)=>({c,i})).filter(({c})=>c.amountUsd>0 && ['settled','in_transit'].includes(c.status));
+  const account=c=>c.account==='Bank'?'银行':['Schwab','Demo Broker'].includes(c.account)?'券商':esc(c.account || '其他');
+  return `<details class="card" id="funds"><summary>资金管理 · 内部转账</summary>
+    <div class="stats">${metric('银行',money(bank))}${metric('券商可用',money(broker))}${metric('在途',money(summary.inTransitUsd))}</div>
+    <small>入金只记一次。转出后资金计入在途，到达后再确认到账，内部转账不改变净投入。其他账户按原标签保留。</small>
+    ${list.length ? `<div class="form-grid">
+      <label><span class="field-label">从哪笔余额转出</span><select id="cashFrom" class="select-field">${list.map(({c,i})=>`<option value="${i}">${account(c)} · ${c.status==='in_transit'?'在途':'可用'} · ${formatMoney(c.amountUsd)}</option>`).join('')}</select></label>
+      <label><span class="field-label">去向</span><select id="cashTo" class="select-field"><option value="Schwab">券商</option><option value="Bank">银行</option></select></label>
+      ${field('cashAmount','转账金额 (USD)')}
+    </div><button class="btn-outline" id="cashMove">转入在途</button>` : '<p>在上方选择入金并指定账户后即可转账。</p>'}
+    ${(appState.transfers || []).slice(-5).reverse().map(t=>eventRow(t)).join('')}
+  </details>`;
+}
+
+function bindFunding() {
+  if (!get('cashFrom')) return;
+  const from=()=>appState.cashBalances[num('cashFrom')];
+  function reflect() {
+    const c=from();
+    get('cashAmount').value=Number(c.amountUsd).toFixed(2);
+    get('cashTo').value=c.status==='in_transit' ? (c.account==='Bank'?'Bank':'Schwab') : c.account==='Bank'?'Schwab':'Bank';
+    get('cashMove').textContent=c.status==='in_transit'?'确认到账':'转入在途';
+  }
+  reflect();
+  get('cashFrom').onchange=reflect;
+  get('cashMove').onclick=()=>{
+    const c=from(), target=value('cashTo'), amount=num('cashAmount');
+    const arrive=c.status==='in_transit';
+    if (!(amount>0 && amount<=Number(c.amountUsd)) || Math.abs(amount*100-Math.round(amount*100))>1e-6) return alert('请核对可用余额，金额最多两位小数');
+    if (!arrive && (target===c.account || (target==='Schwab' && c.account==='Demo Broker'))) return alert('请选择其他收款账户');
+    const label=(arrive?'到账':'转入在途')+' · '+(target==='Bank'?'银行':'券商');
+    if (!confirm(label+' '+formatMoney(amount)+'？只记录已经发生的资金移动。')) return;
+    rememberEntry();
+    const id=crypto.randomUUID();
+    c.amountUsd=Number((Number(c.amountUsd)-amount).toFixed(2));
+    appState.cashBalances=appState.cashBalances.filter(b=>b!==c || b.amountUsd>0);
+    appState.cashBalances.push({id,account:target,status:arrive?'settled':'in_transit',amountUsd:amount,label});
+    (appState.transfers ||= []).push({id,date:getTodayStr(),title:label,amount,from:c.account,to:target});
+    ui.csvPreview=null;
+    recordHistoryPoint();
+    saveState();
+    navigate('overview');
+  };
+}
+
+function reportCard(key,first,last,trades) {
+  const rows=trades.filter(t=>/buy|reinvest/i.test(t.action));
+  const buys=rows.reduce((n,t)=>n+Math.abs(t.amount ?? t.quantity*t.price),0);
+  const sales=trades.filter(t=>/sell/i.test(t.action)).reduce((n,t)=>n+Math.abs(t.amount ?? t.quantity*t.price),0);
+  const completed=new Set(Object.keys(appState.planLog || {}).filter(m=>m.startsWith(key)));
+  const cycle=cycleForMonth();
+  if (cycle.completed && cycle.cycleKey.startsWith(key)) completed.add(cycle.cycleKey);
+  const marks=appState.historySnapshots.filter(p=>p.date.startsWith(key));
+  const changes=readChanges().rows.filter(t=>Number.isFinite(t?.time) && getLocalDateStr(new Date(t.time)).startsWith(key));
+  return `<section class="card" id="autoReport">
+    ${heading(esc(key)+(key.length===4?' 年报':' 月报'),'<small>按已有记录自动汇总</small>')}
+    <div class="stats">${metric('买入金额',money(buys))}${metric('卖出金额',money(sales))}${metric('已标记定投',completed.size+' 个月')}</div>
+    <div class="split line"><span>期内最后快照${last?' · '+esc(last.date):''}</span><strong>${last?money(last.valueUsd):'—'}</strong></div>
+    <div class="split line"><span>快照区间净变动（扣除净投入）</span><strong>${first && last ? money(last.valueUsd-first.valueUsd-(last.investedUsd-first.investedUsd),true) : '—'}</strong></div>
+    <small>${first && last ? esc(first.date)+' 至 '+esc(last.date)+' · ' : '缺少跨期快照，未估算损益。'}期内 ${marks.length} 个估值日 · 本机记录 ${changes.length} 次变灯。税后收入不重复计入净变动。</small>
+  </section>`;
+}
+
+function planEstimate(model) {
+  const cycle=cycleForMonth();
+  if (!model.signal || !(cycle.plannedUsd>0)) return '';
+  const budget=Number(cycle.plannedUsd);
+  const available=appState.cashBalances.filter(c=>c.status==='settled' && ['Schwab','Demo Broker'].includes(c.account))
+    .reduce((n,c)=>n+Number(c.amountUsd),0);
+  const reserve=Math.min(Math.max(0,available-budget), Number(appState.settings.reserveUsd) || 0);
+  const code=model.signal.code;
+  const extra=code==='blue'?Math.min(reserve,budget*0.5):code==='purple'?reserve:0;
+  const core=code==='red'?0:code==='yellow'?budget/2:budget;
+  return `<details id="planEstimate" ${watch.estimateOpen?'open':''}><summary>本月计划测算 · ${model.signal.badge}</summary>
+    <div class="stats">${metric('核心模拟',money(core+extra))}${metric('防守模拟',money(budget-core))}${metric('其中动用备用金',money(extra))}</div>
+    <small>按月度全额测算，未扣本月已成交金额。绿灯全额计入核心，黄灯均分，红灯转入防守。蓝灯最多额外模拟半个月，紫灯以自设备用金额度为限。备用金仅来自超过月度计划的券商可用现金。</small>
+    <p>${cycle.completed?'本月已标记完成。':''}${model.fresh?'':'按最近快照演示。'}${available<budget?'券商可用现金低于计划，请先核对余额。':''}仅供核对计划，不下单、不记账。</p>
+    ${nav('settings','设置月度额度与备用金上限 →')}
+  </details>`;
+}
 function entryForm() {
   return `<section class="card">
     ${heading('记一笔',nav('income','股息与利息 →'))}
@@ -1018,6 +1124,7 @@ function entryForm() {
         ${field('meDate','日期',getTodayStr(),'date','required')}
         <label><span class="field-label">理由（可选）</span>${tags()}</label>
       </div>
+      <label class="hidden" id="accountPicker"><span class="field-label">资金账户</span><select class="select-field" id="meAccount"><option value="Schwab">券商</option><option value="Bank">银行</option></select></label>
       <div class="form-grid" id="meTradeFields">${field('meSymbol','代码','','text')}${field('meQty','股数')}${field('mePrice','成交价 (USD)')}</div>
       <div class="form-grid hidden" id="bondFields">${field('bondCode','短债编号','','text')}${field('face','面值 (USD)')}${field('maturity','到期日','','date')}</div>
       <div class="form-grid">${field('meAmount','金额 (USD)，交易可按股数推算')}${field('meFx','交易日汇率，默认当前汇率',ui.fxInfo.rate.toFixed(4))}</div>
@@ -1033,10 +1140,11 @@ function manualEntry(e) {
   const fx=num('meFx'), trade=['buy','sell'].includes(kind);
   const amount=num('meAmount') || (trade ? qty*price : 0);
   const credit=kind==='deposit' || kind==='sell';
-  const settled=appState.cashBalances.filter(c=>c.status==='settled' && c.amountUsd>0 && ['Schwab','Demo Broker'].includes(c.account));
+  const account=['deposit','withdrawal'].includes(kind)?value('meAccount'):'Schwab';
+  const settled=appState.cashBalances.filter(c=>c.status==='settled' && c.amountUsd>0 && (account==='Bank'?c.account==='Bank':['Schwab','Demo Broker'].includes(c.account)));
   const cash=settled.reduce((n,c)=>n+Number(c.amountUsd),0);
-  const id='manual-'+Date.now();
-  const common={id,date,tag,account:'Schwab',fxCnyAtTx:fx};
+  const id='manual-'+crypto.randomUUID();
+  const common={id,date,tag,account,fxCnyAtTx:fx};
   if (!date || date>getTodayStr() || !(fx>0 && amount>0 && Number.isFinite(amount))) return alert('请核对日期、金额和汇率');
   if (trade && (!validSymbol(sym) || price<=0 || qty<0 || (qty && Math.abs(amount-price*qty)>0.01))) return alert('请填写代码、成交价，并核对股数和金额');
   if (kind==='sell') {
@@ -1044,6 +1152,7 @@ function manualEntry(e) {
     if (!owned || owned.quantity+1e-8 < (qty || amount/price)) return alert('卖出数量超过持仓');
   }
   if (kind==='tbill' && (!validSymbol(value('bondCode').toUpperCase()) || num('face')<amount || value('maturity')<=date)) return alert('请核对编号、面值和到期日');
+  if (kind==='withdrawal' && amount>cash+0.005) return alert('当前账户余额不足，无法记录出金');
   if (!credit && cash+0.005<amount && !confirm('本机可用现金不足。仍记录这笔历史交易并扣完可用余额？请随后核对现金快照。')) return;
   rememberEntry();
   if (trade) {
@@ -1055,13 +1164,243 @@ function manualEntry(e) {
     appState.tbills.push({id,cusip:value('bondCode').toUpperCase(),purchaseDate:date,maturityDate:maturity,
       faceValueUsd:face,costUsd:amount,yieldPct:(face/amount-1)*36500/days});
   } else appState.capitalFlows.push({...common,type:kind,amountUsd:amount});
-  if (credit) appState.cashBalances.push({id:'cash-'+id,account:'Schwab',status:'settled',amountUsd:amount,label:trade?'卖出所得':'手动入金'});
+  if (credit) appState.cashBalances.push({id:'cash-'+id,account,status:'settled',amountUsd:amount,label:trade?'卖出所得':'手动入金'});
   else deductCashFromBalances(amount,settled);
   ui.csvPreview=null;
   recordHistoryPoint();
   saveState();
   navigate('overview');
   if (trade && ui.liveHoldingsQuotes) runLiveSync(false);
+}
+
+// 本机仅保留各条业务记录的摘要，导出、加密上传时排除。行情、缓存、自动快照不计作编辑。
+function portableLedger(ledger) {
+  const { _localRevision, ...data } = ledger;
+  return structuredClone(data);
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])]));
+  return value;
+}
+
+async function digest(text) {
+  const hash = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+  return btoa(String.fromCharCode(...new Uint8Array(hash)));
+}
+
+const moneyGroups = ['transactions','capitalFlows','cashBalances','tbills','dividends','transfers'];
+const groupLabels = {transactions:'成交',capitalFlows:'出入金',cashBalances:'现金',tbills:'短债',dividends:'收入',
+  transfers:'转账',journal:'手记',notes:'持仓笔记',settings:'设置',plan:'定投计划',checks:'季度复核',estimate:'估值基准',prices:'手动报价'};
+
+function businessRecords(ledger) {
+  const entries = [];
+  for (const key of [...moneyGroups,'journal']) {
+    const ids = new Map();
+    for (const [i,item] of (ledger[key] || []).entries()) {
+      const id = String(item.id ?? ('legacy-'+i));
+      const seq = ids.get(id) || 0;
+      ids.set(id,seq+1);
+      entries.push([key,id+'#'+seq,item]);
+    }
+  }
+  for (const [key,note] of Object.entries(ledger.notes)) entries.push(['notes',key,note]);
+  const sp=ledger.market.sp500;
+  entries.push(['settings','all',ledger.settings],
+    ['plan','all',[ledger.monthlyCycle,ledger.planLog || {},ledger.planStartMonth]],
+    ['checks','all',ledger.satelliteHealthCheck],
+    ['estimate','all',[sp.forwardEpsConsensus,sp.epsDate]],
+    ['prices','all',ledger.priceEdits || {}]);
+  return entries;
+}
+
+async function fingerprints(ledger) {
+  const rows=businessRecords(ledger);
+  const result={};
+  for (let i=0;i<rows.length;i+=100) {
+    await Promise.all(rows.slice(i,i+100).map(async ([key,id,value])=>{
+      const [name,hash]=await Promise.all([digest(key+'|'+id),digest(JSON.stringify(canonical(value)))]);
+      result[key+':'+name]=hash;
+    }));
+  }
+  return result;
+}
+
+function diffCounts(base, target) {
+  const counts={added:0,changed:0,removed:0,total:0,groups:{}};
+  for (const key of new Set([...Object.keys(base),...Object.keys(target)])) {
+    if (base[key]===target[key]) continue;
+    const group=key.split(':')[0];
+    counts.groups[group]=(counts.groups[group] || 0)+1;
+    counts.total++;
+    counts[!Object.hasOwn(base,key)?'added':!Object.hasOwn(target,key)?'removed':'changed']++;
+  }
+  return counts;
+}
+
+const describeCounts = c => `新增 ${c.added} · 修改 ${c.changed} · 删除 ${c.removed}`;
+const describeGroups = c => Object.entries(c.groups).map(([key,n])=>(groupLabels[key] || '其他')+' '+n).join(' · ');
+function revisionFor(cfg) {
+  const saved=loadGistSyncConfig();
+  const base=appState._localRevision;
+  return cfg.gistId && cfg.gistId===saved.gistId && cfg.lastSyncedAt && base?.stamp===cfg.lastSyncedAt &&
+    base?.rows && typeof base.rows==='object' ? base.rows : null;
+}
+
+let diffSequence=0;
+async function updatePending() {
+  const btn=get('syncSummary');
+  if (!btn || !appState) return;
+  const seq=++diffSequence;
+  const cfg=loadGistSyncConfig();
+  const base=revisionFor(cfg);
+  btn.textContent=cfg.gistId ? '同步状态待核对' : '本机账本 · 加密同步';
+  btn.title='仅统计本机业务记录变化。点击后可手动核对云端。';
+  if (!base || blocked) return;
+  try {
+    const counts=diffCounts(base,await fingerprints(appState));
+    if (seq!==diffSequence) return;
+    btn.textContent=counts.total ? `${counts.total} 项修改待上传` : '本机无待上传修改';
+    btn.title=describeCounts(counts)+' · 不含行情和自动快照';
+    if (get('pendingDetail')) get('pendingDetail').textContent=describeCounts(counts)+'　'+describeGroups(counts);
+  } catch (_) {
+    if (seq===diffSequence) btn.textContent='待核对同步状态';
+  }
+}
+
+// 资金变化具有联动性。两端同时改动时，禁止把交易和余额分开拼接。
+function mergeLedgers(local,cloud,base,left,right) {
+  if (!base) return null;
+  const result=portableLedger(cloud);
+  const keys=new Set([...Object.keys(base),...Object.keys(left),...Object.keys(right)]);
+  const conflict=[];
+  const pick = groups => {
+    const ids=[...keys].filter(id=>groups.includes(id.split(':')[0]));
+    const l=ids.some(id=>base[id]!==left[id]);
+    const r=ids.some(id=>base[id]!==right[id]);
+    if (l && r && ids.some(id=>left[id]!==right[id])) conflict.push(groups.map(k=>groupLabels[k]).join('、'));
+    return l && !r;
+  };
+  if (pick(moneyGroups)) {
+    for (const k of [...moneyGroups,'historySnapshots','lastCsvImportDate']) result[k]=structuredClone(local[k]);
+    result.market.quotes={...cloud.market.quotes,...structuredClone(local.market.quotes)};
+  }
+  if (pick(['settings'])) result.settings=structuredClone(local.settings);
+  if (pick(['plan'])) for (const key of ['monthlyCycle','planLog','planStartMonth']) result[key]=structuredClone(local[key]);
+  if (pick(['checks'])) result.satelliteHealthCheck=structuredClone(local.satelliteHealthCheck);
+  if (pick(['estimate'])) for (const k of ['forwardEpsConsensus','epsDate','forwardPe']) result.market.sp500[k]=local.market.sp500[k];
+  if (pick(['prices'])) {
+    result.priceEdits=structuredClone(local.priceEdits);
+    for (const sym of Object.keys(local.priceEdits || {})) if (local.market.quotes[sym]) result.market.quotes[sym]=structuredClone(local.market.quotes[sym]);
+  }
+  return {result,conflict};
+}
+
+async function mergeNotes(merge,local,cloud,base,left,right) {
+  const {result,conflict}=merge;
+  for (const group of ['journal','notes']) {
+    const indexed=async ledger=>{
+      const map=new Map();
+      for (const [key,id,item] of businessRecords(ledger)) {
+        if (key===group) map.set(key+':'+await digest(key+'|'+id),[id,item]);
+      }
+      return map;
+    };
+    const l=await indexed(local),r=await indexed(cloud);
+    for (const key of new Set([...l.keys(),...r.keys()])) {
+      if (left[key]===right[key] || left[key]===base[key]) continue;
+      if (right[key]!==base[key]) {conflict.push(groupLabels[group]);continue;}
+      if (l.has(key)) r.set(key,l.get(key)); else r.delete(key);
+    }
+    if (group==='journal') result.journal=[...r.values()].map(([,item])=>item);
+    else result.notes=Object.fromEntries(r.values());
+  }
+  return merge;
+}
+
+function chooseSync({local,cloud,compare,merge,knownVersion}) {
+  const status = counts => counts ? esc(describeCounts(counts))+'<small>'+esc(describeGroups(counts))+'</small>' : '尚无共同基准';
+  const conflicts=merge?.conflict.length;
+  const canMerge=merge && !conflicts && local.total && cloud.total && compare.total;
+  return new Promise(resolve=>{
+    const done = choice=>{ pendingChoice=null; closeModal(); resolve(choice); };
+    pendingChoice=()=>done('cancel');
+    showModal(`${heading('核对两端账本')}
+      <p>本机相对上次同步</p>${status(local)}
+      <p>云端相对上次同步</p>${status(cloud)}
+      <p>用云端替换本机将产生</p>${status(compare)}
+      ${conflicts ? `<p class="warn-text">双方同时更改了${esc([...new Set(merge.conflict)].join('、'))}。合并已暂停。取消后先导出本机备份，核对两端差异。</p>` : ''}
+      <small>只统计业务记录。行情和自动快照不计入。完成前请勿在另一台设备同时写入。</small>
+      <button type="button" class="btn-link" id="syncExport">先导出本机备份</button>
+      <div class="actions">
+        ${canMerge ? '<button class="btn-primary" data-choice="merge">合并并同步两端</button>' : ''}
+        ${!compare.total ? '<button class="btn-primary" data-choice="same">确认一致</button>' : ''}
+        ${compare.total ? '<button class="btn-outline" data-choice="pull">云端替换本机</button>' : ''}
+        ${compare.total && ((local && !cloud.total) || (!local && knownVersion)) ? '<button class="btn-outline" data-choice="push">本机更新云端</button>' : ''}
+        <button class="btn-outline" data-choice="cancel">取消</button>
+      </div>`,()=>{
+      get('syncExport').onclick=exportLocal;
+      get('modalHost').querySelectorAll('[data-choice]').forEach(b=>b.onclick=()=>done(b.dataset.choice));
+    });
+  });
+}
+let pendingChoice=null;
+
+async function reconcile(cfg) {
+  const initial=appState;
+  const snapshot=portableLedger(initial);
+  const before=storedVersion;
+  const originalConfig=JSON.stringify(loadGistSyncConfig());
+  const guard=()=>{
+    if (JSON.stringify(loadGistSyncConfig())!==originalConfig || blocked || initial!==appState || before!==storedVersion || localStorage.getItem(STORAGE_STATE_KEY)!==before ||
+        JSON.stringify(snapshot)!==JSON.stringify(portableLedger(appState))) throw new Error('本机有新修改，请重新核对。');
+  };
+  guard();
+  const res=await pullLedgerFromGist(cfg);
+  const cloud=prepareBackup(res.plainJson);
+  const [left,right]=await Promise.all([fingerprints(snapshot),fingerprints(cloud)]);
+  guard();
+  const base=revisionFor(cfg);
+  const merge=base ? await mergeNotes(mergeLedgers(snapshot,cloud,base,left,right),snapshot,cloud,base,left,right) : null;
+  guard();
+  const choice=await chooseSync({knownVersion:cfg.lastSyncedAt===res.updatedAt,local:base && diffCounts(base,left),cloud:base && diffCounts(base,right),compare:diffCounts(left,right),merge});
+  if (choice==='cancel') return '已取消，账本未更改。';
+  guard();
+  let next=snapshot, stamp=res.updatedAt;
+  if (choice==='push' && !base && !confirm('首次建立对照，确认用本机账本替换上次同步的云端版本？')) return '已取消。';
+  if (choice==='pull') {
+    if (!backupPrompt(cloud)) return '已取消覆盖本机。';
+    next=cloud;
+  } else if (choice==='merge' || choice==='push') {
+    next=choice==='merge' ? prepareBackup(JSON.stringify(merge.result)) : snapshot;
+    const sent=await pushLedgerToGist(portableLedger(next),{...cfg,lastSyncedAt:res.updatedAt});
+    stamp=sent.updatedAt;
+  }
+  const rows=await fingerprints(next);
+  guard();
+  next._localRevision={stamp,rows};
+  storeLedger(next);
+  saveGistSyncConfig({gistId:cfg.gistId,lastSyncedAt:stamp});
+  appState=next;
+  lastEntry=null;
+  ui.csvPreview=null;
+  ui.csvError=null;
+  ui.selectedSymbol='';
+  watch.live=false;
+  get('indexNotice').hidden=true;
+  notice();
+  return choice==='merge' ? '已合并并加密上传，另一设备请核对后拉取。' : '两端业务记录已核对。';
+}
+
+function exportLocal() {
+  const blob = new Blob([JSON.stringify(portableLedger(appState), null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `longview-ledger-${getTodayStr()}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 function backupPrompt(next) {
@@ -1120,6 +1459,7 @@ function renderImportTab(summary) {
 
   return `
     ${entryForm()}
+    ${fundingPanel(summary)}
     ${health(summary)}
     <section class="card">
       <div class="card-header" style="flex-wrap:wrap;">
@@ -1172,7 +1512,7 @@ function renderImportTab(summary) {
     </div>
 
     <!-- 跨设备端到端加密云同步（GitHub 私有 Gist） -->
-    <section class="card">
+    <section class="card" id="syncPanel">
       <div class="card-header" style="flex-wrap:wrap;">
         <div>
           <h2 class="card-title">跨设备加密云同步（GitHub Secret Gist）</h2>
@@ -1181,6 +1521,7 @@ function renderImportTab(summary) {
         <span class="num card-subtitle">${gistCfg.lastSyncedAt ? `上次同步 ${escapeHtml(gistCfg.lastSyncedAt.slice(0, 16).replace('T', ' '))}` : '尚未云端同步'}</span>
       </div>
 
+      <p id="pendingDetail" class="muted">核对成功后显示本机编辑数，行情刷新不计入。首次核对请先导出备份。</p>
       <div class="form-grid" style="margin-bottom:12px;">
         <div>
           <label class="field-label" for="gistTokenInput">GitHub Token（仅需 gist 权限）</label>
@@ -1198,8 +1539,8 @@ function renderImportTab(summary) {
 
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <button type="button" class="btn-outline" id="btnSaveGistCfg" ${ui.gistSync.busy ? 'disabled' : ''}>保存 Gist ID</button>
-        <button type="button" class="btn-primary" id="btnPushGist" ${ui.gistSync.busy ? 'disabled' : ''}>${ui.gistSync.busy ? '同步中…' : '加密上传到 Gist'}</button>
-        <button type="button" class="btn-outline" id="btnPullGist" ${ui.gistSync.busy ? 'disabled' : ''}>从 Gist 拉取并解密</button>
+        <button type="button" class="btn-outline" id="btnPushGist" ${ui.gistSync.busy ? 'disabled' : ''}>${ui.gistSync.busy ? '同步中…' : '新建或更新备份'}</button>
+        <button type="button" class="btn-primary" id="btnPullGist" ${ui.gistSync.busy ? 'disabled' : ''}>核对并同步</button>
         <button type="button" class="btn-outline" id="btnClearGistCfg" ${ui.gistSync.busy ? 'disabled' : ''}>清除本机同步配置</button>
       </div>
       <div class="sync-status-line ${gistStatusCls}" id="gistSyncStatus" role="status">${escapeHtml(ui.gistSync.status)}</div>
@@ -1300,9 +1641,11 @@ function bindImportEvents() {
     });
   }
 
+  bindFunding();
   get('manualEntryForm').onsubmit = manualEntry;
   get('meKind').onchange = () => {
     const kind=value('meKind');
+    get('accountPicker').classList.toggle('hidden',!['deposit','withdrawal'].includes(kind));
     get('meTradeFields').classList.toggle('hidden',!['buy','sell'].includes(kind));
     get('bondFields').classList.toggle('hidden',kind!=='tbill');
     get('manualHint').textContent = ['deposit','withdrawal'].includes(kind) ? '计入净投入与现金余额' : '交易不计入净投入';
@@ -1331,6 +1674,8 @@ function bindImportEvents() {
 
   document.getElementById('btnSaveGistCfg')?.addEventListener('click', () => {
     const cfg = readGistForm();
+    if (!/^[a-f0-9]{20,64}$/i.test(cfg.gistId)) return alert('请输入有效的 Gist ID');
+    if (cfg.gistId !== loadGistSyncConfig().gistId) { delete appState._localRevision; if (!saveState()) return; }
     saveGistSyncConfig(cfg);
     ui.gistSync = { busy: false, status: '已在当前浏览器保存 Gist ID。', tone: 'gain' };
     renderApp();
@@ -1339,20 +1684,28 @@ function bindImportEvents() {
   document.getElementById('btnClearGistCfg')?.addEventListener('click', () => {
     if (!window.confirm('确定清除本机保存的 Gist ID 和同步时间？云端备份会保留。')) return;
     clearGistSyncConfig();
+    delete appState._localRevision;
+    saveState();
     ui.gistSync = { busy: false, status: '已清除本机同步配置。', tone: 'muted' };
     renderApp();
   });
 
   document.getElementById('btnPushGist')?.addEventListener('click', async () => {
     const cfg = readGistForm();
-    if (!window.confirm('将当前账本加密后上传到 GitHub Secret Gist？持有链接的人可以取得密文。')) return;
+    if (cfg.gistId) { get('btnPullGist').click(); return; }
+    if (!window.confirm('创建新的 GitHub Secret Gist 并上传加密账本？持有链接的人可以取得密文。')) return;
     ui.gistSync = { busy: true, status: '正在本地加密并上传至 Secret Gist…', tone: 'muted' };
     renderApp();
     try {
       if (blocked || localStorage.getItem(STORAGE_STATE_KEY) !== storedVersion) throw new Error('本机账本读取异常或版本已变化，已暂停上传。');
-      const res = await pushLedgerToGist(appState, cfg);
+      const upload=portableLedger(appState);
+      const rows=await fingerprints(upload);
+      const res = await pushLedgerToGist(upload, cfg);
       const saved = { ...cfg, gistId: res.gistId, lastSyncedAt: res.updatedAt };
       saveGistSyncConfig(saved);
+      if (loadGistSyncConfig().gistId !== res.gistId) throw new Error('已创建加密备份，但本机未能保存配置。请在 GitHub 核对。');
+      appState._localRevision={stamp:res.updatedAt,rows};
+      saveState();
       ui.gistSync = {
         busy: false,
         status: res.created
@@ -1369,30 +1722,13 @@ function bindImportEvents() {
 
   document.getElementById('btnPullGist')?.addEventListener('click', async () => {
     const cfg = readGistForm();
-    ui.gistSync = { busy: true, status: '正在从 Secret Gist 拉取并本地解密…', tone: 'muted' };
+    ui.gistSync = { busy: true, status: '正在核对云端与本机账本…', tone: 'muted' };
     renderApp();
     try {
-      const res = await pullLedgerFromGist(cfg);
-      const next = prepareBackup(res.plainJson);
-      if (!backupPrompt(next)) {
-        ui.gistSync = { busy: false, status: '已取消覆盖本地账本。', tone: 'muted' };
-        renderApp();
-        return;
-      }
-      storeLedger(next);
-      lastEntry = null;
-      watch.live = false;
-      get('indexNotice').hidden = true;
-      appState = next;
-      blocked = false;
-      notice();
-      ui.selectedSymbol = '';
-      ui.csvError = null;
-      ui.csvPreview = null;
-      saveGistSyncConfig({ ...cfg, lastSyncedAt: res.updatedAt });
-      ui.gistSync = { busy: false, status: '云端账本已解密并恢复到当前浏览器。', tone: 'gain' };
+      const status=await reconcile(cfg);
+      ui.gistSync={busy:false,status,tone:'muted'};
       renderApp();
-      runLiveSync(false);
+      if (!status.startsWith('已取消')) runLiveSync(false);
     } catch (err) {
       ui.gistSync = { busy: false, status: err.message || '拉取或解密失败。', tone: 'loss' };
       renderApp();
@@ -1407,7 +1743,7 @@ function bindImportEvents() {
     if (!file) return;
     let imported = false;
     try {
-      const next = prepareBackup(await file.text());
+      const next = portableLedger(prepareBackup(await file.text()));
       if (!backupPrompt(next)) {
         return;
       }
@@ -1431,17 +1767,7 @@ function bindImportEvents() {
       if (imported) runLiveSync(false);
     }
   });
-  if (btnExport) {
-    btnExport.addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify(appState, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `longview-ledger-${getTodayStr()}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-    });
-  }
+  if (btnExport) btnExport.onclick=exportLocal;
 
   const btnReset = document.getElementById('btnResetServer');
   if (btnReset) {
@@ -1499,6 +1825,7 @@ function timeline() {
     ...appState.dividends.map(t=>({date:t.date,title:t.symbol+' 税后收入',amount:t.netUsd})),
     ...appState.tbills.map(t=>({date:t.purchaseDate,title:'短债认购',amount:t.costUsd})),
     ...(appState.journal || []),
+    ...(appState.transfers || []),
     ...Object.values(appState.planLog || {}).map(date=>({date,title:'已完成定投计划'}))
   ].sort((a,b)=>String(b.date).localeCompare(String(a.date)));
 }
@@ -1513,7 +1840,7 @@ function tags() {
 
 function renderReview() {
   const rows = timeline();
-  const periods = [...new Set([monthKey(),...rows.map(t=>String(t.date).slice(0,7))])].sort().reverse();
+  const periods = [...new Set([monthKey(),...[...rows,...appState.historySnapshots].map(t=>String(t.date).slice(0,7))])].sort().reverse();
   const key = periods.some(p=>p.startsWith(ui.period || '!')) ? ui.period : monthKey();
   const matches = t=>String(t.date).startsWith(key);
   const sum = (list, fn)=>list.filter(matches).reduce((n,t)=>n+fn(t),0);
@@ -1532,6 +1859,8 @@ function renderReview() {
   <section class="card">${heading('随手记','<small>可只选标签</small>')}
     <div class="note-row">${tags()}<input class="input-field" id="thought" aria-label="一句话手记" maxlength="100" placeholder="一句话，可留空"><button class="btn-primary" id="addThought">记下</button></div>
   </section>
+  ${reportCard(key,first,last,trades)}
+  ${agenda(key)}
   <section class="card">${heading('记录时间线','<small>交易自动收录</small>')}${entries.map(eventRow).join('')||'<p class="muted">这段时间还没有记录</p>'}</section>`;
 }
 
@@ -1553,7 +1882,7 @@ function renderSettings(summary) {
     </div></details>
   </section>
   <section class="card">${heading('月度计划与资产目标')}
-    <div class="form-grid">${field('day','每月定投日',s.monthlyDcaDay)}${field('planned','每月金额 (USD)',s.monthlyDcaAmountUsd || '')}${field('goal','目标资产 (USD)',s.goalUsd || '')}</div>
+    <div class="form-grid">${field('day','每月定投日',s.monthlyDcaDay)}${field('planned','每月金额 (USD)',s.monthlyDcaAmountUsd || '')}${field('goal','目标资产 (USD)',s.goalUsd || '')}${field('reserveUsd','可模拟动用的备用金上限 (USD)',s.reserveUsd || '')}</div>
     <small>月末不足天数时按最后一天计算。金额留空表示不设置。</small>
   </section>
   <section class="card">${heading('资产分类与目标','<small>合计 100%</small>')}
@@ -1571,7 +1900,7 @@ function bindTools(summary) {
   get('addThought')?.addEventListener('click',()=>{
     const tag=value('reason'), title=value('thought');
     if (!tag && !title) return get('thought').focus();
-    (appState.journal ||= []).push({date:getTodayStr(),tag,title:title || '随手记'});
+    (appState.journal ||= []).push({id:crypto.randomUUID(),date:getTodayStr(),tag,title:title || '随手记'});
     ui.period=monthKey();
     saveState();
     renderApp();
@@ -1593,13 +1922,13 @@ function bindTools(summary) {
     const day=num('day'), planned=num('planned'), goal=num('goal'), weight=num('weight'), focus=value('focusSymbol').toUpperCase();
     const dip=num('dip'), deep=num('deep'), warm=num('warm'), hot=num('hot');
     if (pct.some(p=>p<0 || p>100) || Math.abs(pct.reduce((a,b)=>a+b,0)-100)>1e-6) return alert('各类目标应在 0 至 100 之间，合计为 100%');
-    if (!Number.isInteger(day) || day<1 || day>31 || planned<0 || goal<0 || weight<0 || weight>100 || (focus && !validSymbol(focus))) return alert('请检查日期、金额、标的与权重');
+    if (!Number.isInteger(day) || day<1 || day>31 || num('reserveUsd')<0 || planned<0 || goal<0 || weight<0 || weight>100 || (focus && !validSymbol(focus))) return alert('请检查日期、金额、标的与权重');
     if (!(dip>0 && deep>dip && deep<=100 && warm>0 && hot>warm)) return alert('请检查回撤与市盈率阈值的顺序');
     if (s.monthlyDcaDay!==day || s.monthlyDcaAmountUsd!==planned) {
       appState.monthlyCycle = {...cycleForMonth(),dueDate:'',plannedUsd:planned};
     }
     get('indexNotice').hidden = true;
-    Object.assign(s,{targets,monthlyDcaDay:day,monthlyDcaAmountUsd:planned,goalUsd:goal,coreSatWeightPct:weight,focusSymbol:focus,rules:{dip,deep,warm,hot}});
+    Object.assign(s,{targets,reserveUsd:num('reserveUsd'),monthlyDcaDay:day,monthlyDcaAmountUsd:planned,goalUsd:goal,coreSatWeightPct:weight,focusSymbol:focus,rules:{dip,deep,warm,hot}});
     s.categories ||= {};
     active(summary).forEach((h,i)=>{s.categories[h.symbol]=value('group'+i);});
     ui.sections=[...document.querySelectorAll('#modules input:checked')].map(x=>x.value);
@@ -1674,6 +2003,7 @@ function validSymbol(sym) { return /^[A-Z0-9][A-Z0-9.\-]{0,11}$/.test(sym); }
 function setPrice(sym, price, origin) {
   if (!(price>0 && Number.isFinite(price))) return;
   const quotes=appState.market.quotes;
+  (appState.priceEdits ||= {})[sym]={price,date:getTodayStr(),origin};
   quotes[sym]={...quotes[sym],name:quotes[sym]?.name || sym,price,quoteDate:getTodayStr(),origin,
     dayChangePct:null,premarketPrice:null,postmarketPrice:null};
 }
@@ -1695,6 +2025,7 @@ function showModal(innerHtml, onMount) {
 }
 
 function closeModal() {
+  if (pendingChoice) return pendingChoice();
   const host = document.getElementById('modalHost');
   host.classList.add('hidden');
   host.oninput = null;
@@ -1914,11 +2245,39 @@ function openAddDividendModal() {
 /* ==========================================================================
    启动初始化
    ========================================================================== */
+async function prepareOffline() {
+  const status = get('offlineStatus');
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) {
+    status.textContent='此浏览器需联网启动';
+    return;
+  }
+  const refreshStatus=()=>{
+    status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
+  };
+  try {
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261212-dual',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.ready;
+    refreshStatus();
+    window.addEventListener('offline',refreshStatus);
+    window.addEventListener('online',refreshStatus);
+  } catch (_) {
+    status.textContent=navigator.serviceWorker.controller ? '使用已缓存页面' : '离线页面未就绪';
+  }
+}
+
 async function bootstrap() {
   loadPrefs();
   loadWatch();
   await loadInitialState();
+  prepareOffline();
 
+  document.addEventListener('toggle',e=>{
+    if (e.target.id==='planEstimate') watch.estimateOpen=e.target.open;
+  },true);
+  get('syncSummary').onclick=()=>{
+    if (ui.tab!=='import') navigate('import');
+    get('syncPanel')?.scrollIntoView({block:'start'});
+  };
   document.addEventListener('click', e=>{
     if (e.target.closest('#lightExpand')) {
       watch.open = !watch.open;
@@ -1932,6 +2291,12 @@ async function bootstrap() {
     if (target) navigate(target.dataset.go || 'detail',target.dataset.openSym);
   });
   document.addEventListener('change',e=>{
+    if (e.target.id === 'closeOnly') {
+      watch.closeOnly=e.target.checked;
+      get('indexNotice').hidden=true;
+      savePrefs();
+      paintSignal();
+    }
     if (e.target.id === 'nearPct') {
       watch.near = Number(e.target.value);
       if (get('indexNotice').dataset.kind === 'near') get('indexNotice').hidden = true;
@@ -1998,7 +2363,7 @@ async function bootstrap() {
 
 let liveSyncInFlight = false;
 async function runLiveSync(forceFx) {
-  if (liveSyncInFlight || !appState) return;
+  if (liveSyncInFlight || !appState || ui.gistSync.busy) return;
   if (!forceFx && document.activeElement?.matches('#gistTokenInput, #gistPassphraseInput, #gistIdInput')) return;
   liveSyncInFlight = true;
   const ledgerAtStart = appState;
