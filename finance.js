@@ -502,25 +502,27 @@ export function previewStrategy(state, summary, opt) {
   const deepest=Math.max(opt.past,...paid.map((v,i)=>v?[20,25,30,40][i]:0));
   // 已退出紫灯或已使用补仓机会的旧档差额不会重新分给深档。
   const closed=opt.catchup==='closed' || (code && code!=='purple');
-  const expired=closed ? Math.max(0,cuts[[0,20,25,30,40].indexOf(deepest)]-(used-blue)) : 0;
+  const through=closed ? deepest : opt.expiredThrough || 0;
+  const expired=paid.reduce((v,n,i)=>v+(dipLevels[i]<=through?Math.max(0,cuts[i+1]-cuts[i]-n):0),0);
   const left=Math.max(0,start-used-expired);
   const usable=Math.min(cash,left,Math.max(0,maxPlan-used));
   const blueRoom=(deepest || code==='purple')?0:Math.max(0,limit-blue);
-  const blueExtra=code==='blue' && !opt.completed ? Math.min(blueRoom,usable,Math.round(monthly*(draw>=15?1:.5))) : 0;
+  const blueExtra=!opt.blueDone && code==='blue' && !opt.completed ? Math.min(blueRoom,usable,Math.round(monthly*(draw>=15-1e-9?1:.5))) : 0;
   let balance=usable, owed=0, extra=blueExtra;
   const steps=[20,25,30,40].map((level,i)=>{
     const amount=cuts[i+1]-cuts[i];
     const gap=Math.max(0,amount-paid[i]);
     const prior=level<=deepest;
-    const catchup=prior && code==='purple' && opt.catchup==='allow';
-    const active=code==='purple' && ((!prior && draw>=level) || catchup);
+    const canceled=level<=through;
+    const catchup=prior && !canceled && code==='purple' && opt.catchup==='allow';
+    const active=code==='purple' && ((!prior && draw>=level-1e-9) || catchup);
     const fill=active ? Math.min(balance,gap) : 0;
     balance-=fill;
     extra+=fill;
     if (active && opt.catchup==='wait') owed+=gap-fill;
-    if (prior && code==='purple' && opt.catchup==='wait') owed+=gap;
+    if (prior && !canceled && code==='purple' && opt.catchup==='wait') owed+=gap;
     const status=paid[i]>amount?'超出预算':prior
-      ? !gap?'已用完':code!=='purple'?'旧档已关闭':catchup?'合并补一次':opt.catchup==='wait'?'待到账':'不再追补'
+      ? !gap?'已用完':canceled || code!=='purple'?'旧档已关闭':catchup?'合并补一次':opt.catchup==='wait'?'待到账':'不再追补'
       : active?'本次触发':'尚未触发';
     return {level,amount:usd(amount),paid:usd(paid[i]),fill:usd(fill),status};
   });
@@ -541,7 +543,7 @@ export function previewContributions(summary, settings, opt) {
   const assets=Math.max(0,cents(summary.totalValueUsd-summary.inTransitUsd)-emergency);
   const defense=Math.max(0,cents(summary.defenseUsd-summary.inTransitUsd)-emergency);
   const satellite=cents(summary.satelliteUsd);
-  const cap=Number(settings.targets?.satellite ?? 10);
+  const cap=settings.accumulate ? 10 : Number(settings.targets?.satellite ?? 10);
   const need=cap>0 ? Math.max(0,Math.ceil(satellite*100/cap)-assets) : satellite ? null : 0;
   const savings=cents(opt.savings);
   const gap=cents(opt.setup)+3*cents(opt.necessary)-cents(opt.saved);
@@ -570,4 +572,56 @@ export function previewContributions(summary, settings, opt) {
     months:!need ? need : savings ? Math.ceil((Math.max(0,gap)+need)/savings) : null,
     weight:assets ? satellite*100/assets : 0,next:after ? satellite*100/after : 0,
     plans:[10,15,20].map(split)};
+}
+
+// 起步模式沿用原账本。仅在用户核对收盘并保存时推进本轮，盘中报价不写入状态。
+const dipLevels=[20,25,30,40];
+export function confirmedRound(previous, {date,high,close,budget}, today) {
+  const at=Date.parse(date+'T00:00:00Z');
+  if (!Number.isFinite(at) || new Date(at).toISOString().slice(0,10)!==date ||
+      [0,6].includes(new Date(at).getUTCDay()) || date>today || (previous && date<previous.closeOn))
+    throw new Error('请核对美股交易日，不能早于上次确认日期。');
+  const peak=previous?.peak ?? high;
+  if (![peak,close].every(n=>Number.isFinite(n) && n>0 && n<=1e12)) throw new Error('请填写有效的高点和收盘点位。');
+  if (previous && close>=peak) return null;
+  const draw=(1-close/peak)*100;
+  if (!previous && draw<10-1e-9) throw new Error('回撤尚未达到 10%，无需启动本轮。');
+  if (!previous && !(Number.isFinite(budget) && budget>=0 && budget<=1e12)) throw new Error('请核对起始额度。');
+  const level=Math.max(0,...dipLevels.filter(n=>draw>=n-1e-9));
+  const deepest=Math.max(previous?.deepest||0,level);
+  const expiredThrough=level ? previous?.expiredThrough||0 : deepest;
+  return {roundStart:previous?.roundStart||date,peak,budgetUsd:previous?.budgetUsd ?? Math.floor(budget*100+.000001)/100,
+    closeOn:date,closeLevel:close,deepest,expiredThrough,
+    priorLevel:previous?.closeOn===date?previous.priorLevel:previous?.deepest||0};
+}
+
+export function validAccumulation(s) {
+  const b=s.monthBudget,r=s.dipRound;
+  const amount=v=>Number.isFinite(v) && v>=0 && v<=1e12;
+  if ((s.accumulate!=null && typeof s.accumulate!=='boolean') || (s.billMinimumUsd!=null && !amount(s.billMinimumUsd))) return false;
+  if (b!=null && (!/^\d{4}-(0[1-9]|1[012])$/.test(b.cycleKey) || !amount(b.amountUsd))) return false;
+  if (r==null) return true;
+  return [r.closeOn,r.roundStart].every(d=>typeof d==='string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d))) &&
+    r.roundStart<=r.closeOn && amount(r.budgetUsd) && amount(r.peak) && amount(r.closeLevel) &&
+    r.closeLevel>0 && r.peak>r.closeLevel && [r.deepest,r.expiredThrough,r.priorLevel].every(n=>[0,...dipLevels].includes(n)) &&
+    r.expiredThrough<=r.deepest && r.priorLevel<=r.deepest;
+}
+
+// 期末净流入近似法。只用实际快照；资料不足时不推测历史回撤。
+export function snapshotDrawdown(snapshots) {
+  let last=null,nav=1,peak=1,count=0;
+  const byDay=new Map((snapshots||[]).map(p=>[p.date,p]));
+  for (const day of [...byDay.keys()].sort()) {
+    const p=byDay.get(day);
+    if (!(p.valueUsd>0 && Number.isFinite(p.valueUsd) && Number.isFinite(p.investedUsd))) {
+      last=null;count=0;nav=peak=1;continue;
+    }
+    if (last) {
+      const adjusted=p.valueUsd-(p.investedUsd-last.investedUsd);
+      if (adjusted<=0) {count=0;nav=peak=1;}
+      else {nav*=adjusted/last.valueUsd;peak=Math.max(nav,peak);}
+    }
+    last=p;count++;
+  }
+  return count>=2 ? {draw:100*(1-nav/peak),count,date:last.date} : null;
 }

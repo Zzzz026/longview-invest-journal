@@ -990,3 +990,27 @@ details.card > summary {font-size:15px}
 @media(max-width:800px) {
   .growth-options,#growthResults .stats,#billCalendar .stats {grid-template-columns:minmax(0,1fr)}
 }
+
+/* 首页计划与收盘核对 */
+#todayPlan {border-color:var(--accent-border);overflow-wrap:anywhere}
+#todayPlan .split,#phaseSetup .split,#roundForm .actions {flex-wrap:wrap;gap:4px 12px}
+.phase-name {font-size:13px;color:var(--accent);font-weight:650}
+.today-task {margin:8px 0 4px}
+.phase-numbers {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:14px 0;gap:10px}
+.phase-numbers>div {background:var(--surface-muted);padding:12px;border-radius:12px;border:1px solid var(--border)}
+.phase-numbers .metric-mid {font-size:19px}
+.round-info {margin:12px 0;padding:12px;background:var(--accent-bg);border:1px solid var(--accent-border);border-radius:12px}
+#roundForm .actions,#phaseSetup .actions,#phaseSetup p,#roundForm p {margin:14px 0 0}
+#phaseSetup details {padding-top:12px;border-top:1px solid var(--border);margin-bottom:12px}
+#roundForm label,#phaseSetup label {min-width:0}
+#roundForm input[type=checkbox] {width:18px;height:18px;vertical-align:middle}
+#roundPreview {padding:12px 0;color:var(--accent)}
+@media(max-width:600px){
+  .phase-numbers {grid-template-columns:minmax(0,1fr);gap:6px}
+  .phase-numbers>div {display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 12px;flex-wrap:wrap}
+  .phase-numbers .metric-mid {font-size:16px}
+  #phaseSetup .actions button,#roundForm .actions button {width:100%}
+  #todayPlan .btn-link {min-height:34px}
+}
+#syncGuide:not([hidden]) {display:block;margin:6px 0 10px;font-size:12px;overflow-wrap:anywhere}
+.sync-help {margin-top:12px}

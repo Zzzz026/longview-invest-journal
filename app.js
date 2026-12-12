@@ -11,9 +11,12 @@ import {
   indexSignal,
   planFunds,
   previewStrategy,
-  previewContributions
-} from './finance.js?v=20261213-start';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-start';
+  previewContributions,
+  confirmedRound,
+  validAccumulation,
+  snapshotDrawdown
+} from './finance.js?v=20261213-plan';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-plan';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -21,7 +24,7 @@ import {
   fetchLiveUsMarketData,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261213-start';
+} from './market-fx.js?v=20261213-plan';
 import {
   loadGistSyncConfig,
   saveGistSyncConfig,
@@ -167,7 +170,7 @@ function prepareBackup(json) {
       || !['asOf', 'fxAsOf'].every(key => typeof next.market[key] === 'string')) {
     throw new Error('账本结尾或设置不完整，请保留原文件并重新导出。');
   }
-  if (!validPlan(next.settings)) throw new Error('请核对定投策略设置');
+  if (!validPlan(next.settings) || !validAccumulation(next.settings)) throw new Error('请核对定投策略设置');
   if ((next.transfers != null && (!Array.isArray(next.transfers) || !next.transfers.every(isRecord))) ||
       (next.journal != null && (!Array.isArray(next.journal) || !next.journal.every(isRecord))) ||
       (next.planLog != null && !isRecord(next.planLog)) ||
@@ -381,6 +384,210 @@ function overviewHoldings(summary, details = false) {
   }).join('');
 }
 
+// 月度金额只覆盖所选月份。切换模式保留原设置和已核对轮次。
+function budgetFor(cycle=cycleForMonth()) {
+  const s=appState.settings;
+  return s.accumulate && s.monthBudget?.cycleKey===cycle.cycleKey ?
+    s.monthBudget.amountUsd : Number(cycle.plannedUsd)||0;
+}
+
+function savePlanEdit(patch) {
+  if (blocked || ui.gistSync.busy) return alert('当前无法写入，请先核对账本和同步状态。');
+  const next=structuredClone(appState);
+  Object.assign(next.settings,patch);
+  if (!validAccumulation(next.settings)) return alert('请检查计划数值和日期。');
+  try {storeLedger(next);} catch (_) {return alert('计划未保存。请核对其他页面的修改后刷新。');}
+  appState=next;
+  lastEntry=null;
+  get('indexNotice').hidden=true;
+  closeModal();
+  navigate('overview');
+}
+
+function phaseSetup() {
+  const s=appState.settings;
+  showModal(`<div class="trial" id="phaseSetup">
+    ${heading('起步与积累','<small>可随时切回原策略</small>')}
+    <p>先留生活资金。每月用已到账的结余规划，基础定投可按到手收入的 40% 试算，结余不足就下调。</p>
+    <div class="split line">防守目标<strong>15% · 长留 3%</strong></div>
+    <div class="split line">卫星上限<strong>10% · 不自动补仓</strong></div>
+    <div class="split line">绿灯 / 黄灯 / 红灯<strong>基础额的 100% / 75% / 50%</strong></div>
+    <p>防守优先留现金，短债预算按 6% 估算。达到门槛后再考虑一批或两批。每季度复核配置，不自动切换比例。</p>
+    ${field('phaseMin','单笔短债最低面值（美元，可留空）',s.billMinimumUsd || '','number','min="0" inputmode="decimal"')}
+    <details><summary>回撤与加仓规则</summary>
+      <p>首次收盘回撤达到 10% 时，核对并锁定高点和已有储备。仅定投日按前收盘回撤 10% / 15% 加到 1.5 / 2 倍，额外部分累计最多占储备 30%。</p>
+      <p>20% 起保持 1 倍定投，剩余储备按 20%、25%、30%、40% 四档分配 25%、20%、20%、35%。每档只触发一次。退出紫灯取消旧欠额，收复锁定高点才重置。</p>
+      <p>回撤优先。其他情况按远期 PE 判断，达到 24 倍为黄灯，超过 26 倍为红灯。红灯半额用于保持连续投入，历史样本不足以证明最优。</p>
+    </details>
+    <small>原有目标和五色阈值保留。切换只改变计划和提醒，不下单、不改持仓。设置会随下一次手动加密同步传递。</small>
+    <div class="actions"><button class="btn-primary" id="enablePhase">${s.accumulate?'保存起步设置':'启用起步模式'}</button>
+      ${s.accumulate?'<button class="btn-outline" id="disablePhase">切回原策略</button>':''}<button class="btn-link" id="cancelPhase">取消</button></div>
+  </div>`,()=>{
+    get('cancelPhase').onclick=closeModal;
+    get('enablePhase').onclick=()=>{
+      if (!get('phaseMin').reportValidity()) return;
+      savePlanEdit({accumulate:true,billMinimumUsd:num('phaseMin')||null});
+    };
+    get('disablePhase')?.addEventListener('click',()=>savePlanEdit({accumulate:false}));
+  });
+}
+
+function roundInfo(summary) {
+  const cycle=cycleForMonth(),s=appState.settings;
+  const round=s.accumulate?s.dipRound:null;
+  const group=round && trialRounds(appState.transactions).get(round.roundStart);
+  const budget=budgetFor(cycle);
+  const draw=round?100*(1-round.closeLevel/round.peak):null;
+  const option={budget,target:15,completed:cycle.completed,draw,pe:null,
+    start:round?.budgetUsd,blue:(group?.blue||0)/100,paid:[20,25,30,40].map(n=>(group?.['p'+n]||0)/100),
+    past:Math.max(round?.priorLevel||0,round?.expiredThrough||0),
+    expiredThrough:round?.expiredThrough||0,catchup:group?.merged?'closed':'wait',
+    blueDone:!!round && appState.transactions.some(t=>t.reserveAllocation?.roundStart===round.roundStart &&
+      t.reserveAllocation.blue && t.date?.startsWith(cycle.cycleKey))};
+  const calc=previewStrategy(appState,summary,option);
+  return {cycle,round,group,budget,option,calc};
+}
+
+function marketDate() {
+  const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'});
+  return stamp=>{
+    const p=Object.fromEntries(fmt.formatToParts(stamp).map(v=>[v.type,v.value]));
+    return p.year+'-'+p.month+'-'+p.day;
+  };
+}
+
+function openRound() {
+  if (!appState.settings.accumulate) return;
+  const summary=computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr());
+  const {round,calc}=roundInfo(summary),m=watchData();
+  const on=marketDate(),today=on(Date.now());
+  const ready=m.valid && watch.live && !m.sp.cached && closingObservation(m.sp);
+  const stamp=ready?on(m.sp.quotedAt):'';
+  const canUse=ready && (!round || stamp>=round.closeOn);
+  const maxBudget=Math.min(calc.start,calc.funded);
+  showModal(`<form class="trial" id="roundForm" autocomplete="off">
+    ${heading(round?'更新本轮收盘':'锁定回撤起点')}
+    <small>仅使用已核对的美股常规交易收盘值。盘中报价不推进档位。${canUse?'已带入最近盘后报价，请对照行情确认交易日和点位。':'缺少可用盘后报价，请核对后手填。'}</small>
+    ${round?`<p>始于 ${esc(round.roundStart)} · 高点 ${points(round.peak)} · 初始储备 ${formatMoney(round.budgetUsd)}。上次核对 ${esc(round.closeOn)}。</p>`:''}
+    <div class="form-grid">
+      ${field('roundDay','收盘交易日（美东）',canUse?stamp:'','date',`required max="${today}"`)}
+      ${field('roundClose','收盘点位',canUse?m.current:'','number','required min="0.0001"')}
+      ${round?'':field('roundHigh','当时的 52 周高点',canUse?m.high:'','number','required min="0.0001"')+
+        field('roundCash','触发时已有储备（美元）',maxBudget,'number',`required min="0" max="${maxBudget}"`)}
+    </div>
+    ${round?'':`<small>当前核对上限 ${formatMoney(maxBudget)}，已剔除应急金、本月预留与长期防守。含未到期短债估值，实际加仓另受已结算现金限制。若此前已成交，请先核对起始额度和标记。</small>`}
+    <p id="roundPreview" role="status"></p>
+    <label><input required type="checkbox" id="roundVerified"> 已核对交易日、收盘数据和本轮记录</label>
+    <div class="actions"><button type="submit" class="btn-primary" id="roundSave">确认收盘</button><button type="button" class="btn-outline" id="roundCancel">取消</button></div>
+  </form>`,()=>{
+    const next=()=>{
+      const date=value('roundDay');
+      const hour=Number(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'2-digit',hourCycle:'h23'}).format(Date.now()));
+      if (date===today && hour<16 && !(canUse && stamp===date)) throw new Error('请等常规交易收盘后再确认。');
+      return confirmedRound(round,{date,close:num('roundClose'),high:round?.peak??num('roundHigh'),
+        budget:round?.budgetUsd??num('roundCash')},today);
+    };
+    const preview=()=>{
+      const msg=get('roundPreview');
+      try {
+        const r=next();
+        msg.textContent=!r?'收盘已收复锁定高点，确认后结束本轮。原成交标记继续保留。':
+          '回撤 '+(100*(1-r.closeLevel/r.peak)).toFixed(2)+'% · '+(r.deepest?'本轮最深 '+r.deepest+'% 档':'未进紫灯')+
+          (r.expiredThrough?' · '+r.expiredThrough+'% 及更浅档不再补买':'');
+        get('roundSave').textContent=r?'确认收盘':'结束本轮';
+      } catch(e) {msg.textContent=e.message;}
+    };
+    get('roundCancel').onclick=closeModal;
+    get('roundForm').oninput=e=>{
+      if (e.target.id!=='roundVerified') get('roundVerified').checked=false;
+      preview();
+    };
+    get('roundForm').onsubmit=e=>{
+      e.preventDefault();
+      try {
+        const r=next();
+        if (r && !round && trialRounds(appState.transactions).has(r.roundStart))
+          return alert('该日已有加仓记录。为避免重复扣减，请先核对成交标记。');
+        savePlanEdit({dipRound:r});
+      } catch(err) {get('roundPreview').textContent=err.message;}
+    };
+    preview();
+  });
+}
+
+function todayPlan(summary) {
+  const s=appState.settings,m=watchData(),today=getTodayStr();
+  const phase=!!s.accumulate;
+  const {round,budget,cycle,calc:r,option}=roundInfo(summary);
+  const planned=s.monthBudget?.cycleKey===cycle.cycleKey && phase;
+  const broker=planFunds(appState,summary,0,'green');
+  const activeCore=appState.transactions.some(t=>s.coreSymbol && t.symbol===s.coreSymbol &&
+    /buy/i.test(t.action) && t.date?.startsWith(cycle.cycleKey) &&
+    tradeCents(t)>(t.reserveAllocation?reserveTotal(t.reserveAllocation):0));
+  const bills=summary.tbills.filter(t=>!t.daysLeft).length;
+  const check=previewContributions(summary,s,{savings:0,minimum:s.billMinimumUsd});
+  const target=check.plans[1];
+  const stage=!phase?'原策略':!check.net?'起步':target.gap>0?'积累储备':target.orders===2?'分批管理':target.orders===1?'单批管理':'现金起步';
+  const risk=snapshotDrawdown(appState.historySnapshots);
+  const due=today>=cycle.dueDate;
+  const pause=planned && !budget;
+  const sourceDay=round && m.sp.quotedAt && closingObservation(m.sp)?marketDate()(m.sp.quotedAt):'';
+  const outdated=round && (sourceDay>round.closeOn ||
+    (Date.parse(marketDate()(Date.now()))-Date.parse(round.closeOn))/86400000>4);
+  const lockButton=`<button type="button" class="btn-link" data-round>${round?'更新收盘':'核对回撤起点'} →</button>`;
+  const planButton=nav('growth','规划本月 →');
+  const book=nav('import','核对账本 →');
+  const [title,desc,link]=
+    blocked ? ['本机保存已暂停','请先备份当前账本，核对其他页面的更改。',book]:
+    bills ? ['核对短债兑付',bills+' 笔已到期。现金快照已包含兑付时，只移除短债估值。',book]:
+    check.missingCash ? ['先核对应急资金','已结算现金低于账内应急预留，暂缓额外加仓。',book]:
+    phase && r.invalid ? ['核对本轮加仓标记','已用金额超出分档或当前上限，请对照原成交。',book]:
+    pause ? ['本月暂停新增投入','已保存本月零预算。下月恢复常规计划。',planButton]:
+    !s.coreSymbol ? ['设置常规定投标的','已有买入按原分类保留，不自动当作定投或加仓。',nav('settings','设置计划 →')]:
+    !budget ? ['先规划本月结余','收入到账后再分配，生活资金和在途款不算加仓现金。',planButton]:
+    phase && !round && m.valid && m.drawdown<=-10+1e-9 ?
+      ['核对首次回撤收盘','先锁定本轮高点与实际可用储备，盘中变化不触发档位。',lockButton]:
+    round && m.valid && m.current>=round.peak ?
+      ['核对是否收复高点','只有确认收盘达到锁定高点后才结束本轮。',lockButton]:
+    outdated ? ['核对最近一次收盘','上次确认数据已不是最新，更新前暂不展示额外加仓金额。',lockButton]:
+    round && r.light?.code==='purple' ?
+      ['复核紫灯分档','核对最后一次已确认收盘、现金和账户风险。下一交易日复核，避免重复动用额度。',nav('trial','查看本轮 →')]:
+    cycle.completed ? ['本月计划已完成','下次核对时先看短债到期和新增结余。',nav('review','查看复盘 →')]:
+    activeCore ? ['本月已有核心买入','先核对成交，再标记本月计划完成，避免重复投入。',nav('review','核对成交 →')]:
+    r.short ? ['准备本月定投资金','扣除应急金后，距离基础额还差 '+money(r.short)+'。在途资金需确认到账。',planButton]:
+    due ? ['核对本月定投','计划日 '+cycle.dueDate+'。先核对最近收盘和实际成交，节假日按交易日调整。',nav('trial','核对计划 →')]:
+    ['等待本月计划日',cycle.dueDate+' · 已预留基础额 '+money(budget)+'。',planButton];
+  const alertRisk=risk && risk.draw>=30-1e-9;
+  const guard=blocked || !!bills || !!check.missingCash || pause || r.invalid || !budget || !s.coreSymbol;
+  const available=phase && !guard && !outdated?r.usable:0;
+  const ratio=r.light?.code;
+  const lockedInfo=round?`<div class="round-info">
+    <div class="split"><strong>${ratio==='purple'?'紫灯':ratio==='blue'?'蓝灯':'已离开加仓区'} · ${esc(round.closeOn)} 已核对</strong>${link===lockButton?'':lockButton}</div>
+    <small>锁定高点 ${points(round.peak)} · 收盘回撤 ${option.draw.toFixed(2)}% · 已用 ${money(r.used)} · 剩余 ${r.invalid?'请核对':money(r.left)}</small>
+    <small>${outdated?'上次已确认收盘仅供复盘，请更新后再查看分档。':guard?'先核对计划和资金，暂停额外测算。':ratio==='purple'?
+      '按该收盘可复核 '+money(r.extra)+' · 待补 '+money(r.owed)+'。已买部分请及时标记。':
+      ratio==='blue'?(r.deepest?'进过紫灯后仅保留 1 倍。':option.blueDone?'本月已标记蓝灯加仓。':
+        today===cycle.dueDate && round.closeOn<cycle.dueDate?'定投日前收盘参考 · 额外上限 '+money(r.extra)+'。':'只在定投日核对最近一次前收盘。'):'旧档位仍保留，收复高点后才重置。'}
+      ${nav('trial','对照分档 →')}</small>
+  </div>`:'';
+  return `<div class="split"><span class="phase-name">今日安排 · ${stage}</span>
+    <button type="button" class="btn-link" data-phase>${phase?'起步设置':'了解起步模式'} →</button></div>
+    <div class="split today-task"><h2 class="card-title">${esc(title)}</h2>${link}</div>
+    <small>${esc(desc)}</small>
+    ${phase?`<div class="phase-numbers">
+      ${metric(round?'本轮现金上限':'可锁定现金',outdated?'—':money(available))}
+      ${metric('30 天到期面值',money(r.due))}
+      ${metric('防守缺口',money(target.gap))}</div>
+      <small>目标防守 15% · 长留 3% · 卫星上限 10%。
+        ${target.orders==null?'未填短债门槛，先留现金。':target.orders===0?'未到单批门槛。':target.orders===1?'短债预算达到一批门槛。':'短债预算达到两批门槛。'}
+        ${!round && !m.valid?'指数待更新。':''}${planned?'本月使用单独预算。':''}</small>
+      ${!round && link!==lockButton?lockButton:''}${lockedInfo}
+      ${!round && link!==planButton?planButton:''}
+      ${risk?`<small class="${alertRisk?'warn-text':''}">账户快照回撤约 ${risk.draw.toFixed(1)}% · 截至 ${esc(risk.date)}。${alertRisk?'已达 30%，先复核生活资金与集中度。':'按历史快照扣除净入金估算。'}</small>`:'<small>至少两次有效资产快照后估算账户回撤。</small>'}
+      ${check.weight>10.00001?`<small class="warn-text">卫星直接占比 ${check.weight.toFixed(1)}%，新增资金不自动补卫星。${nav('growth','查看稀释进度 →')}</small>`:''}
+      ${[3,6,9,12].includes(Number(today.slice(5,7)))?`<small>本月为季末，请核对配置偏差。${nav('review','季度复核 →')}</small>`:''}`:''}`;
+}
+
 function renderOverviewTab(s, today) {
   const cny = ui.currency === 'CNY';
   const invested = cny ? s.investedCnyHistorical : s.investedUsd;
@@ -415,19 +622,26 @@ function renderOverviewTab(s, today) {
     <div class="split footnote-box"><button class="btn-link" id="btnQuickQuote">手动更新价格</button><button class="btn-link" id="btnToggleChart" aria-expanded="${ui.showHomeChart}">${ui.showHomeChart ? '收起走势 ▴' : '查看长期走势 ▾'}</button></div>
     ${ui.showHomeChart ? `<div class="chart-collapse"><small>市值实线 · 净投入虚线${cny ? ' · 历史点按当前汇率折算' : ''}</small>${renderInvestedVsValueSvg(appState.historySnapshots,ui.currency,ui.fxInfo.rate)}</div>` : ''}
   </section>`;
+  const mode=appState.settings.accumulate;
+  const budget=budgetFor(cycle);
+  const planned=mode?previewContributions(s,appState.settings,{savings:0}):null;
   const allocation = `<section class="card">${heading('配置与目标',nav('settings','调整目标'))}
-    <div class="alloc-list">${s.allocations.map((a,i)=>`<div>
+    ${mode?`<div class="alloc-list">
+      <div class="split line">防守目标 15%<strong>${money(planned.plans[1].goal)}</strong></div>
+      <div class="split line">卫星上限 10%<strong>当前 ${planned.weight.toFixed(1)}%</strong></div>
+      <small>扣除在途与账内应急预留。只用新增资金补防守缺口，余下归核心。</small>
+    </div>`:`<div class="alloc-list">${s.allocations.map((a,i)=>`<div>
       <div class="alloc-row-head"><span>${a.label}</span><span class="${total && a.isWarn ? 'warn-text' : ''}">${a.actualPct.toFixed(1)}% <span class="muted">/ 目标 ${Number(a.targetPct)}%</span></span></div>
       <div class="alloc-track"><div class="alloc-fill" style="width:${Math.max(0,Math.min(100,a.actualPct))}%;background:${colors[i]}"></div><span class="alloc-target-tick" style="left:${Math.min(99,Number(a.targetPct))}%"></span></div>
-    </div>`).join('')}</div>
+    </div>`).join('')}</div>`}
     <div class="footnote-box">${s.focus && appState.settings.coreSatWeightPct > 0 ? `${esc(s.focus)} 穿透估计 ${s.lookThroughSatPct.toFixed(1)}% · ` : ''}${nav('growth','规划新增资金 →')}</div>
   </section>`;
   const plan = `<section class="card-accent">${heading(appState.settings.coreSymbol?'本月定投 · '+esc(appState.settings.coreSymbol):'本月定投',nav('settings','设置计划'))}
-    ${cycle.plannedUsd ? `<div class="split"><strong class="metric-mid">${money(cycle.plannedUsd)}</strong><span>${esc(cycle.dueDate)} · ${period}</span></div>` : '<p>尚未设置月度金额</p>'}
-    ${nav('trial','对照新旧策略 →')}
+    ${budget ? `<div class="split"><strong class="metric-mid">${money(budget)}</strong><span>${esc(cycle.dueDate)} · ${period}</span></div>` : mode && appState.settings.monthBudget?.cycleKey===cycle.cycleKey?'<p>本月预算为零</p>':'<p>尚未设置月度金额</p>'}
+    ${nav('trial','对照新旧策略 →')}${mode?nav('growth','规划本月结余 →'):''}
     ${planOverview(s)}
     ${cycle.todos.map((t,i)=>`<label class="todo-item"><input type="checkbox" data-todo-idx="${i}" ${t.done?'checked':''}>${esc(t.text)}</label>`).join('')}
-    <div class="actions">${cycle.plannedUsd ? `<button class="btn-outline" id="${cycle.completed?'btnUndoCycle':'btnCompleteCycle'}">${cycle.completed?'撤销完成':'标记已完成'}</button>` : ''}
+    <div class="actions">${budget || cycle.completed ? `<button class="btn-outline" id="${cycle.completed?'btnUndoCycle':'btnCompleteCycle'}">${cycle.completed?'撤销完成':'标记已完成'}</button>` : ''}
     ${appState.cashBalances.some(c=>c.status==='in_transit' && c.amountUsd>0 && c.account!=='Bank') ? '<button class="btn-outline" id="btnConvertAch">在途转成交</button>' : ''}</div>
   </section>`;
   const blocks = {
@@ -441,7 +655,7 @@ function renderOverviewTab(s, today) {
     </details>`,
     recent: `<section class="card">${heading('最近记录',nav('review','月度复盘 →'))}${timeline().slice(0,3).map(eventRow).join('') || '<span class="muted">记账后自动生成记录</span>'}</section>`
   };
-  return hero + '<section class="card" id="indexCard">' + renderSignalCard() + '</section>' + primaryCard(s) + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
+  return hero + `<section class="card" id="todayPlan">${todayPlan(s)}</section>` + '<section class="card" id="indexCard">' + renderSignalCard() + '</section>' + primaryCard(s) + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
 }
 
 // 五色卡只保存公开指数的变灯记录。提醒和通知偏好仅作用于本浏览器。
@@ -480,9 +694,20 @@ function closingObservation(sp) {
   return ['year','month','day'].every(k=>start[k]===quote[k]) && Number(quote.hour)>=13;
 }
 
+function planSignal(sp) {
+  const s=appState.settings,round=s.accumulate && s.dipRound;
+  const quote=round ? {...sp,high52w:Math.max(Number(sp.current),round.peak)} : sp;
+  return indexSignal(quote,s.accumulate?undefined:s.rules,getTodayStr());
+}
+
 function watchData() {
   const sp = appState.market.sp500;
-  const model = indexSignal(sp, appState.settings.rules, getTodayStr());
+  const model=planSignal(sp);
+  if (appState.settings.accumulate && model.signal) {
+    const rules={red:'月度基础额保留一半，其余转防守',yellow:'月度基础额保留四分之三，其余转防守',
+      green:'按基础额执行，结余先补防守缺口',blue:'仅定投日核对前收盘与本轮蓝灯额度',purple:'保留 1 倍基础定投，分档按已确认收盘核对'};
+    model.signal.actionRule=rules[model.signal.code];
+  }
   const delay = Number(/^delayed_streaming_(\d+)$/.exec(sp.updateMode)?.[1]) || 0;
   const age = Date.now() - Number(sp.quotedAt);
   const fresh = watch.live && sp.indexSource === 'TradingView' && !sp.cached && !!sp.quotedAt &&
@@ -573,10 +798,11 @@ function renderSignalCard() {
   </div>
   <div class="index-grid">
     ${metric('指数点位',valid ? points(current) : '—')}
-    ${metric('52 周高点',valid ? points(high) : '—')}
+    ${metric('52 周高点',valid ? points(sp.high52w) : '—')}
     ${metric('距高点回撤',formatPct(drawdown,2,false))}
     ${metric('估算远期 PE',pe ? points(pe)+'×' : '—')}
   </div>
+  ${appState.settings.accumulate && appState.settings.dipRound?`<small>本轮依据锁定高点 ${points(appState.settings.dipRound.peak)} 判灯，滚动高点仅作对照。实时信号不更新已确认档位。</small>`:''}
   ${boundary}
   <small>${closeText} · ${watch.closeOnly?'仅收盘确认时提醒':'盘中与收盘均提醒'}</small>
   ${signal ? `<p class="discipline">${fresh?'当前纪律':'规则参考'} · ${signal.actionRule}</p>` : ''}
@@ -588,7 +814,7 @@ function renderSignalCard() {
     <button class="btn-link" id="btnEditSpEps">更新指标</button>
   </div>
   ${watch.open ? `<div class="light-info">
-    <p>回撤 =（指数 ÷ 52 周高点 − 1）× 100%。按未舍入的原值判灯，优先判断回撤。</p>
+    <p>回撤 =（指数 ÷ ${appState.settings.accumulate && appState.settings.dipRound?'本轮锁定高点':'52 周高点'} − 1）× 100%。按未舍入的原值判灯，优先判断回撤。</p>
     ${limits ? `<p>紫灯 ≥ ${limits.deep}% 回撤 · 蓝灯 ≥ ${limits.dip}% 回撤。其余按远期 PE 判断，超过 ${limits.hot}× 为红灯，达到 ${limits.warm}× 为黄灯，否则为绿灯。${nav('settings','调整规则')}</p>` : ''}
     <p>远期 PE = 指数 ÷ 未来 12 个月 EPS。${basis.manual ? '本机手填优先。确认后有效 90 天，清空后恢复周报估算。' : '用周报同期指数和公布的 PE 反推 EPS，存在舍入误差。报告超过 14 天需更新。'}${basis.eps ? ' 本次 EPS ≈ '+points(basis.eps)+'。' : ''}</p>
     ${edges.map(e=>`<div class="split line"><span>${e.to.badge} · ${e.up?'上行':'下行'}${e.inclusive?'达到':'越过'}</span><strong>${points(e.level)} 点</strong></div>`).join('')}
@@ -610,6 +836,8 @@ function paintSignal() {
   if (focus?.id === 'nearPct' && card.contains(focus)) return;
   const focusId = card.contains(focus) ? focus.id : '';
   card.innerHTML = renderSignalCard();
+  const plan=get('todayPlan');
+  if (plan && !plan.contains(focus)) plan.innerHTML=todayPlan(computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr()));
   if (focusId) get(focusId)?.focus({preventScroll:true});
 }
 
@@ -1049,7 +1277,7 @@ function agenda(key) {
     ...appState.tbills.map(b=>({date:b.maturityDate,title:(b.redemption?'短债已兑付 · ':'短债到期 · ')+b.cusip,amount:b.faceValueUsd})),
     ...appState.dividends.map(d=>({date:d.date,title:d.symbol+' 实收',amount:d.netUsd}))
   ];
-  if (cycle.plannedUsd) rows.push({date:cycle.dueDate,title:cycle.completed?'本月定投 · 已完成':'计划定投',amount:cycle.plannedUsd});
+  if (budgetFor(cycle)) rows.push({date:cycle.dueDate,title:cycle.completed?'本月定投 · 已完成':'计划定投',amount:budgetFor(cycle)});
   const list = rows.filter(r=>String(r.date).startsWith(key)).sort((a,b)=>a.date.localeCompare(b.date));
   return list.length ? `<details class="card"><summary>投资日历 · ${list.length} 项</summary>${list.map(eventRow).join('')}</details>` : '';
 }
@@ -1175,7 +1403,8 @@ function bindReserve() {
     if (!t) return;
     const r=t.reserveAllocation;
     get('reserveDate').max=t.date;
-    get('reserveDate').value=r?.roundStart || '';
+    const current=appState.settings.accumulate && appState.settings.dipRound;
+    get('reserveDate').value=r?.roundStart || (current && current.roundStart<=t.date?current.roundStart:'');
     get('reserveRemove').hidden=!r;
     get('reserveCatch').checked=!!r?.merged;
     for (const k of reserveKeys) get('reserve_'+k).value=r?.[k] || '';
@@ -1185,6 +1414,12 @@ function bindReserve() {
     const t=selected();
     if (!t || blocked) return;
     if (r && !validReserve(t,r)) return alert('只填实际加仓，保留至多两位小数，不能超过成交额。蓝紫灯请分笔标记，合并补仓限紫灯使用。');
+    const locked=appState.settings.accumulate && appState.settings.dipRound;
+    if (r && locked && locked.roundStart===r.roundStart) {
+      const deepest=Math.max(0,...[20,25,30,40].filter(n=>r['p'+n]));
+      if (deepest>locked.deepest) return alert('这笔标记超过已确认档位，请先在首页核对收盘。');
+      if (r.merged && locked.expiredThrough>=deepest) return alert('该档补仓机会已关闭，请核对本轮标记。');
+    }
     if (r?.merged && appState.transactions.some(x=>x!==t && x.reserveAllocation?.roundStart===r.roundStart && x.reserveAllocation.merged))
       return alert('本轮已有一笔合并补仓，请先核对原标记。');
     if (!confirm(r?`将这笔成交中的 ${formatMoney(reserveTotal(r)/100)} 标记为额外加仓？不扣减现金。`:'只移除加仓标记，保留成交记录？')) return;
@@ -1284,7 +1519,16 @@ function reportCard(key,first,last,trades) {
 
 function planEstimate(model) {
   const cycle=cycleForMonth();
-  if (!model.signal || !(cycle.plannedUsd>0)) return '';
+  if (!model.signal || !(budgetFor(cycle)>0)) return '';
+  if (appState.settings.accumulate) {
+    const b=budgetFor(cycle),code=model.signal.code;
+    const amount=Math.round(b*(code==='red' ? .5 : code==='yellow' ? .75 : 1)*100)/100;
+    return `<details id="planEstimate" ${watch.estimateOpen?'open':''}><summary>起步模式 · 月度计划参考</summary>
+      <div class="split line">基础额投核心<strong>${money(amount)}</strong></div>
+      <div class="split line">基础额转防守<strong>${money(b-amount)}</strong></div>
+      <small>${cycle.completed?'本月已完成。':''}按${model.fresh?'当前报价':'最近快照'}的灯色举例。额外部分只在上方核对收盘后测算，不自动记账。${nav('growth','规划其余结余 →')}</small>
+    </details>`;
+  }
   const summary=computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr());
   if (appState.settings.coreSymbol) return strategyEstimate(model,summary);
   const budget=Number(cycle.plannedUsd);
@@ -1564,12 +1808,23 @@ async function updatePending() {
   const base=revisionFor(cfg);
   btn.textContent=cfg.gistId ? '同步状态待核对' : '本机账本 · 加密同步';
   btn.title='仅统计本机业务记录变化。点击后可手动核对云端。';
+  const guide=get('syncGuide');
+  if (guide) {
+    guide.hidden=!cfg.gistId;
+    guide.textContent=blocked?'本机写入已暂停':base?'正在核对本机记录':'尚未建立共同基准，先核对两端差异。';
+  }
   if (!base || blocked) return;
   try {
     const counts=diffCounts(base,await fingerprints(appState));
     if (seq!==diffSequence) return;
     btn.textContent=counts.total ? `${counts.total} 项修改待上传` : '本机无待上传修改';
     btn.title=describeCounts(counts)+' · 不含行情和自动快照';
+    const stamp=get('syncGuide');
+    if (stamp) {
+      stamp.hidden=false;
+      stamp.textContent=counts.total ? describeGroups(counts)+' · 请先在本机核对后上传，另一端再拉取。':
+        '本机已对照上次同步，尚未检查云端是否更新。';
+    }
     if (get('pendingDetail')) get('pendingDetail').textContent=describeCounts(counts)+'　'+describeGroups(counts);
   } catch (_) {
     if (seq===diffSequence) btn.textContent='待核对同步状态';
@@ -1593,7 +1848,16 @@ function mergeLedgers(local,cloud,base,left,right) {
     for (const k of [...moneyGroups,'historySnapshots','lastCsvImportDate']) result[k]=structuredClone(local[k]);
     result.market.quotes={...cloud.market.quotes,...structuredClone(local.market.quotes)};
   }
-  if (pick(['settings'])) result.settings=structuredClone(local.settings);
+  const settingsLocal=pick(['settings']);
+  const changed=(rows,groups)=>[...keys].some(id=>groups.includes(id.split(':')[0]) && base[id]!==rows[id]);
+  // 同一轮储备与实际成交有关，不能跨端静默拼接两个不同版本。
+  const roundDiff=JSON.stringify(canonical(local.settings.dipRound))!==JSON.stringify(canonical(cloud.settings.dipRound));
+  const monthDiff=JSON.stringify(canonical(local.settings.monthBudget))!==JSON.stringify(canonical(cloud.settings.monthBudget));
+  const related=groups=>(settingsLocal && changed(right,groups)) ||
+    (changed(right,['settings']) && changed(left,groups));
+  if (roundDiff && related(moneyGroups)) conflict.push('回撤轮次与资金记录');
+  if (monthDiff && related(['plan'])) conflict.push('本月预算与完成状态');
+  if (settingsLocal) result.settings=structuredClone(local.settings);
   if (pick(['plan'])) for (const key of ['monthlyCycle','planLog','planStartMonth']) result[key]=structuredClone(local[key]);
   if (pick(['checks'])) result.satelliteHealthCheck=structuredClone(local.satelliteHealthCheck);
   if (pick(['estimate'])) for (const k of ['forwardEpsConsensus','epsDate','forwardPe']) result.market.sp500[k]=local.market.sp500[k];
@@ -1637,6 +1901,9 @@ const syncFields={
   completed:'完成状态',completedAt:'完成日期',actualFillPrice:'实际均价',todos:'待办',done:'已勾选',text:'内容',
   date:'日期',symbol:'代码',quantity:'数量',action:'买卖',price:'价格',amount:'金额',fees:'费用',account:'账户类型',
   type:'类型',status:'状态',amountUsd:'金额',label:'说明',purchaseDate:'认购日',maturityDate:'到期日',cusip:'短债编号',
+  accumulate:'起步模式',billMinimumUsd:'短债最低面值',monthBudget:'单月基础额',dipRound:'回撤轮次',
+  peak:'锁定高点',budgetUsd:'锁定额度',closeOn:'确认收盘日',closeLevel:'收盘点位',deepest:'最深档位',
+  expiredThrough:'已失效至',priorLevel:'上次最深档位',
   reserveAllocation:'加仓标记',roundStart:'本轮起始日',merged:'合并补仓',blue:'蓝灯',p20:'紫灯 20%',p25:'紫灯 25%',p30:'紫灯 30%',p40:'紫灯 40%',
   redemption:'短债兑付',confirmedOn:'核对日期',cashIncluded:'已含在余额',creditedUsd:'补记现金',
   faceValueUsd:'面值',costUsd:'成本',yieldPct:'年收益率 %',tag:'标签',title:'内容',description:'说明',
@@ -1789,7 +2056,8 @@ async function reconcile(cfg) {
   let next=snapshot, stamp=res.updatedAt;
   if (choice==='push' && !base && !confirm('首次建立对照，确认用本机账本替换上次同步的云端版本？')) return '已取消。';
   if (choice==='pull') {
-    if (!backupPrompt(cloud)) return '已取消覆盖本机。';
+    const pending=base && diffCounts(base,left);
+    if (!backupPrompt(cloud,pending)) return '已取消覆盖本机。';
     next=cloud;
   } else if (choice==='merge' || choice==='push') {
     next=choice==='merge' ? prepareBackup(JSON.stringify(merge.result)) : snapshot;
@@ -1822,9 +2090,9 @@ function exportLocal() {
   URL.revokeObjectURL(url);
 }
 
-function backupPrompt(next) {
+function backupPrompt(next,pending=null) {
   const stats = b=>`成交 ${b.transactions.length} 笔，资金流水 ${b.capitalFlows.length} 笔，收入 ${b.dividends.length} 笔，手记 ${(b.journal||[]).length + Object.keys(b.notes).length} 条，最近导入 ${b.lastCsvImportDate || '无'}`;
-  return window.confirm(`即将替换本机账本。请先保留需要的备份。\n本机　${stats(appState)}\n备份　${stats(next)}\n确认替换？`);
+  return window.confirm(`即将替换本机账本。${pending?.total?'本机有 '+pending.total+' 项待上传改动，选择云端可能丢失这些改动。'+describeGroups(pending)+'。':''}请先保留需要的备份。\n本机　${stats(appState)}\n备份　${stats(next)}\n确认替换？`);
 }
 
 function renderImportTab(summary) {
@@ -1939,9 +2207,13 @@ function renderImportTab(summary) {
           <h2 class="card-title">跨设备加密云同步（GitHub Secret Gist）</h2>
           <span class="card-subtitle">手动上传加密备份。拿到 Gist 链接的人可以看到密文。浏览器只记住 Gist ID 和同步时间。</span>
         </div>
-        <span class="num card-subtitle">${gistCfg.lastSyncedAt ? `上次同步 ${escapeHtml(gistCfg.lastSyncedAt.slice(0, 16).replace('T', ' '))}` : '尚未云端同步'}</span>
+        <span class="num card-subtitle">${Number.isFinite(Date.parse(gistCfg.lastSyncedAt))?'云端版本时间 · 本地时区 '+esc(new Date(gistCfg.lastSyncedAt).toLocaleString('zh-CN',{hour12:false})):'尚未云端同步'}</span>
       </div>
 
+      <details class="sync-help"><summary>电脑和手机怎样同步？</summary>
+        <p>新增记录后，先在改动端点「核对并同步」，核对差异再更新云端。另一端再核对并接收。两边都有修改时先备份，能安全合并才会出现合并选项。</p>
+        <small>网站版本联网加载。策略模式、单月基础额、已确认收盘与成交标记随账本同步。行情开关、主题和通知按设备分别设置。收入、生活开支试算不会上传。</small>
+      </details>
       <p id="pendingDetail" class="muted">核对成功后显示本机编辑数，行情刷新不计入。首次核对请先导出备份。</p>
       <div class="form-grid" style="margin-bottom:12px;">
         <div>
@@ -2241,7 +2513,7 @@ function recordHistoryPoint(state=appState) {
 }
 
 /* ==========================================================================
-   5. 沙盘工具页（5–10年定投+奖金70/30推演 & 卫星个股估值矩阵，收纳于二级页不扰首页）
+   5. 复盘、计划与模拟工具
    ========================================================================== */
 function timeline() {
   return [
@@ -2264,7 +2536,34 @@ function tags() {
   return `<select class="select-field" id="reason"><option value="">不加标签</option>${['按计划','再平衡','临时调整','继续观察'].map(x=>`<option>${x}</option>`).join('')}</select>`;
 }
 
-function renderReview() {
+function allocationReview(summary) {
+  const s=appState.settings;
+  if (!s.accumulate) return '';
+  const now=previewContributions(summary,s,{savings:0,minimum:s.billMinimumUsd});
+  const plan=now.plans[1],quarter=Math.ceil(Number(monthKey().slice(5))/3);
+  const start=monthKey().slice(0,5)+String(3*quarter-2).padStart(2,'0');
+  const buys=appState.transactions.filter(t=>t.date>=start && t.date<=getTodayStr() && /buy/i.test(t.action));
+  const extra=buys.reduce((v,t)=>v+(t.reserveAllocation?reserveTotal(t.reserveAllocation):0),0)/100;
+  const goal=Number(s.goalUsd);
+  const phase=!now.net?'起步准备':goal>0 && now.net>=goal?'目标已达，复核保全需求':
+    plan.gap>0?'积累储备':'长期增长';
+  const row=(k,v)=>`<div class="split line"><span>${k}</span><strong>${v}</strong></div>`;
+  return `<section id="allocationReview" class="card trial">
+    ${heading('本季配置复核','<small>第 '+quarter+' 季度 · '+phase+'</small>')}
+    <small>按本机当前配置核对，独立于上方复盘周期。不会自动切换策略或卖出持仓。</small>
+    ${row('扣除应急金和在途后的资产',money(now.net))}
+    ${goal>0?row('资产目标进度',(now.net*100/goal).toFixed(1)+'%'):''}
+    ${row('防守缺口 · 目标 15%',money(plan.gap))}
+    ${row('卫星直接占比 · 上限 10%',now.weight.toFixed(1)+'%')}
+    ${now.need?row('仅靠新增资金降至上限还需',money(now.need)):''}
+    ${row('本季已标记额外加仓',money(extra))}
+    ${now.net?row('核心跌 40%、卫星跌 60% 时组合预计跌幅',plan.risk.toFixed(1)+'%'):''}
+    <small>${now.net && plan.risk>=30?'压力情景下可能跌超三成。':''}如近期要用钱，先单列必要支出，核对可以承担的损失。短债到期面值与结算现金分开看。</small>
+    <div class="actions">${nav('growth','规划下笔结余 →')}${nav('sandbox','测算长期支出 →')}</div>
+  </section>`;
+}
+
+function renderReview(summary) {
   const rows = timeline();
   const periods = [...new Set([monthKey(),...[...rows,...appState.historySnapshots].map(t=>String(t.date).slice(0,7))])].sort().reverse();
   const key = periods.some(p=>p.startsWith(ui.period || '!')) ? ui.period : monthKey();
@@ -2285,6 +2584,7 @@ function renderReview() {
   <section class="card">${heading('随手记','<small>可只选标签</small>')}
     <div class="note-row">${tags()}<input class="input-field" id="thought" aria-label="一句话手记" maxlength="100" placeholder="一句话，可留空"><button class="btn-primary" id="addThought">记下</button></div>
   </section>
+  ${allocationReview(summary)}
   ${reportCard(key,first,last,trades)}
   ${agenda(key)}
   <section class="card">${heading('记录时间线','<small>交易自动收录</small>')}${entries.map(eventRow).join('')||'<p class="muted">这段时间还没有记录</p>'}</section>`;
@@ -2307,10 +2607,13 @@ function renderSettings(summary) {
       ${[...new Set([...order,...Object.keys(optionalBlocks)])].filter(k=>Object.hasOwn(optionalBlocks,k)).map(k=>`<div class="split line"><label><input type="checkbox" value="${k}" ${order.includes(k)?'checked':''}> ${optionalBlocks[k]}</label><button class="btn-outline" data-up>上移</button></div>`).join('')}
     </div></details>
   </section>
+  <section class="card">${heading(s.accumulate?'正在使用起步模式':'正在使用原策略','<button type="button" data-phase class="btn-link">切换策略 →</button>')}
+    <small>${s.accumulate?'防守目标 15%，卫星上限 10%。下方自定义目标、五色阈值和蓝灯倍数只在原策略生效。其余设置两种模式共用。':'可切换到起步模式，原配置始终保留。'}</small>
+  </section>
   ${planSettings(s)}
   <section class="card">${heading('月度计划与资产目标')}
     <div class="form-grid">${field('day','每月定投日',s.monthlyDcaDay)}${field('planned','每月金额 (USD)',s.monthlyDcaAmountUsd || '')}${field('goal','目标资产 (USD)',s.goalUsd || '')}${field('reserveUsd','可模拟动用的备用金上限 (USD)',s.reserveUsd ?? '')}</div>
-    <small>月末不足天数时按最后一天计算。设置常规定投代码后，备用金上限仅用于短债模拟，留空按未到期短债估值计算，填 0 停用。</small>
+    <small>月末不足天数时按最后一天计算。起步模式下，备用金上限约束本轮储备。原策略设置常规定投代码后，上限用于短债模拟。留空按可核对资金估算，填 0 停用。</small>
   </section>
   <section class="card">${heading('资产分类与目标','<small>合计 100%</small>')}
     <div class="form-grid">${keys.map(k=>field(k,groups[k]+' %',s.targets[k])).join('')}</div>
@@ -2374,12 +2677,12 @@ function openGrowth(summary) {
   const fx=summary.fx,settings=structuredClone(appState.settings);
   const entry=(id,label,v='')=>field('grow'+id,label,v,'number','min="0" max="1000000000000" inputmode="decimal"');
   const cycle=cycleForMonth();
-  const planned=cycle.completed ? 0 : Number(cycle.plannedUsd)||0;
+  const planned=cycle.completed ? 0 : budgetFor(cycle);
   let currency=ui.currency;
   const factor=()=>currency==='CNY'?fx:1;
   get('mainView').innerHTML=`<section class="card trial">
     ${heading('新增资金规划',nav('more','返回更多'))}
-    <small>只需填本月结余。按账本快照估算，不写入账本，离开即清空。</small>
+    <small>只需填本月结余。输入离开后清空，不保存收入或开支。${settings.accumulate?'可单独确认本月基础额。':''}</small>
     <form id="growthForm" autocomplete="off">
       <div class="form-grid">
         ${entry('Savings','本月可分配结余')}
@@ -2394,7 +2697,7 @@ function openGrowth(summary) {
         <small>按启动费用加 3 个月必要开支计算。已备妥部分只抵扣缺口，不转入投资。留空视为已备足。</small>
       </details>
       <details><summary>短债门槛与估值情景</summary>
-        <div class="form-grid">${entry('Min','券商单笔最低面值（始终为美元）')}
+        <div class="form-grid">${entry('Min','券商单笔最低面值（始终为美元）',settings.accumulate && settings.billMinimumUsd || '')}
         <label><span class="field-label">草案情景</span><select class="select-field" id="growColor">
           <option value="green">常规 · 先补防守缺口</option><option value="yellow">黄灯 · 基础额的 75%</option>
           <option value="red">红灯 · 基础额的 50%</option></select></label></div>
@@ -2439,6 +2742,8 @@ function openGrowth(summary) {
       <div class="stats">${metric('先补生活资金',cash(r.living))}${metric('可用于投资',cash(r.free))}${metric('基础额 · 调整前',cash(r.base))}</div>
       ${r.unfunded?`<p class="warn-text">生活资金仍差 ${cash(r.unfunded)}，本月不分配投资。</p>`:r.free<base?'<small>结余不足，基础额已下调，不动用储备。</small>':''}
       <small>生活资金与可投资金额合计等于本月结余。基础额已含在可投资金额里。</small>
+      ${settings.accumulate && !cycle.completed && value('growSavings')!==''?`<div class="actions"><button type="button" id="applyBudget" class="btn-outline">${r.base?'仅本月采用 '+formatMoney(r.base)+' 基础额':'本月暂停定投'}</button></div><small>只保存本月基础额，灯色调整另算，下月恢复原计划。</small>`:''}
+      ${settings.accumulate && settings.monthBudget?.cycleKey===cycle.cycleKey && !cycle.completed?'<button type="button" class="btn-link" id="resetBudget">恢复常规月度金额</button>':''}
     </section>
     <div class="growth-options">${r.plans.map(p=>`<section class="card trial">
       ${heading('防守 '+p.target+'%',p.target===15?'<small>候选方案</small>':'')}
@@ -2465,6 +2770,12 @@ function openGrowth(summary) {
         <p>目标内实际防守资金先留总资产的 3%，剩余一半作为短债预算。按面值近似，包含已有短债，未扣除不可立即动用的资产。这里只判断规模，实际可买数量取决于券商报价、最低数量和已结算余额。</p>
       </details>
     </section>`;
+    get('applyBudget')?.addEventListener('click',()=>{
+      if (monthKey()!==cycle.cycleKey) return alert('月份已变化，请重读账本。');
+      if (confirm(`确认 ${cycle.cycleKey} 的基础定投额为 ${formatMoney(r.base)}？不保存收入或支出，不新增成交。`))
+        savePlanEdit({monthBudget:{cycleKey:cycle.cycleKey,amountUsd:r.base}});
+    });
+    get('resetBudget')?.addEventListener('click',()=>savePlanEdit({monthBudget:null}));
   }
   form.oninput=update;
   update();
@@ -2473,30 +2784,33 @@ function openGrowth(summary) {
 // 试算使用打开时的账本快照，页面切换即丢弃，不参与同步。
 function openTrial(summary) {
   const rounds=trialRounds(appState.transactions);
+  const {round,option,group}=roundInfo(summary);
+  let useRound=!!round;
   const model=watchData(),cycle=cycleForMonth();
   const snapshot=structuredClone({settings:appState.settings,cashBalances:appState.cashBalances});
   const stamp=model.sp.quotedAt ? timeLabel(model.sp.quotedAt) : model.sp.indexDate;
   const input=(key,label,v='',attrs='')=>field('trial'+key,label,v,'number','min="0" '+attrs);
-  const initial=model.valid ? Math.max(0,-model.drawdown) : '';
+  const initial=round?option.draw:model.valid ? Math.max(0,-model.drawdown) : '';
   const percent=initial===''?'':Number(initial.toFixed(6));
   const prior=model.pe>0 ? Number(model.pe.toFixed(5)) : '';
   const main=get('mainView');
   main.innerHTML=`<section class="card trial">
     ${heading('策略试算',nav('more','返回更多'))}
     <small>仅在此页预览 · 离开后清空 · 不改原策略、提醒或账本</small>
+    ${round?`<p>已带入 ${esc(round.closeOn)} 确认收盘、起始预算和 ${group?.count||0} 笔加仓。${option.blueDone?'本月蓝灯加仓已标记。':''}估值另用当前快照。</p>`:''}
     <form id="trialForm" autocomplete="off">
       <div class="form-grid">
-        ${input('Budget','基础定投（美元）',cycle.plannedUsd || '')}
+        ${input('Budget','基础定投（美元）',budgetFor(cycle) || '')}
         ${input('Draw','距高点回撤 %',percent,'max="99.999999" placeholder="输入假设回撤"')}
         ${input('Pe','远期 PE',prior,'placeholder="可留空"')}
-        <label><span class="field-label">草案防守目标</span><select class="select-field" id="trialTarget"><option value="10">10%</option><option value="15" selected>15%</option><option value="20">20%</option></select></label>
+        <label><span class="field-label">对照防守目标</span><select class="select-field" id="trialTarget"><option value="10">10%</option><option value="15" selected>15%</option><option value="20">20%</option></select></label>
       </div>
       <small>${model.valid?'指数快照 '+esc(stamp || '日期未知')+' · '+(closingObservation(model.sp)?'盘后报价':'未确认收盘'):'暂缺有效指数，可输入假设值'}。回撤填正数，两栏使用相同的回撤与估值。${prior===''?'缺少估值时只判断蓝紫灯。':''}</small>
-      <div class="actions"><button type="button" class="btn-link" id="trialReload">重置并读取最新快照</button>
+      <div class="actions"><button type="button" class="btn-link" id="trialReload">重新读取账本与快照</button>
         <label><input type="checkbox" id="trialDone" ${cycle.completed?'checked':''}> 本月基础定投已完成</label></div>
       <details id="trialHistory">
         <summary>本轮已用额度与补仓记录</summary>
-        <small>旧账本无法辨认加仓批次。默认按新一轮、尚未加仓试算。已有成交时请填本轮起始额度和实际额外投入，勿计入基础定投。</small>
+        <small>${round?'本轮使用已保存的收盘记录与加仓标记。':'无已锁定轮次，按尚未加仓试算。'}已有成交时请填本轮起始额度和实际额外投入，勿计入基础定投。</small>
         ${rounds.size?`<div class="form-grid">
           <label><span class="field-label">从已标记成交带入本轮</span>
             <select id="trialRound" class="select-field">${[...rounds].sort(([a],[b])=>b.localeCompare(a)).map(([date,r])=>`<option value="${esc(date)}">${esc(date)} 起 · ${r.count} 笔</option>`).join('')}</select>
@@ -2507,7 +2821,7 @@ function openTrial(summary) {
         <details><summary>按本轮锁定高点计算回撤</summary>
           <div class="form-grid">${input('Peak','本轮首次触发时的 52 周高点')}${input('Close','已确认的指数收盘点位')}</div>
           <button type="button" class="btn-link" id="trialUsePeak">计算并带入回撤</button>
-          <small id="trialPeakHint" role="status">请自行核对收盘值。收复高点后用上方重置按钮清空历史，下一次触发时再开始新一轮。</small>
+          <small id="trialPeakHint" role="status">请自行核对收盘值。启用起步模式后，在首页核对收盘，收复锁定高点时可结束本轮。</small>
         </details>
         <div class="form-grid">
           ${input('Start','本轮起始额度（美元）','','placeholder="空白按现有资金估计"')}
@@ -2532,14 +2846,20 @@ function openTrial(summary) {
     const opt={draw,pe:pe===''?null:Number(pe)===prior?model.pe:Number(pe),budget:num('trialBudget'),
       target:num('trialTarget'),completed:get('trialDone').checked,blue:num('trialBlue'),
       paid:[20,25,30,40].map(n=>num('trialPaid'+n)),past:num('trialPast'),catchup:value('trialCatch'),
+      expiredThrough:useRound?option.expiredThrough:0,blueDone:useRound && option.blueDone,
       start:value('trialStart')===''?null:num('trialStart')};
+    if (useRound) {
+      opt.past=Math.max(opt.past,option.expiredThrough);
+      if (option.catchup==='closed') opt.catchup='closed';
+    }
     out.innerHTML=trialResults(previewStrategy(snapshot,summary,opt),opt,summary);
   };
   get('trialRecall')?.addEventListener('click',()=>{
     const group=rounds.get(value('trialRound'));
     if (!group) return;
+    useRound=round?.roundStart===value('trialRound');
     for (const k of reserveKeys) get(k==='blue'?'trialBlue':'trialPaid'+k.slice(1)).value=group[k]/100 || '';
-    get('trialPast').value=String(Math.max(0,...[20,25,30,40].filter(n=>group['p'+n])));
+    get('trialPast').value=String(Math.max(useRound?option.past:0,...[20,25,30,40].filter(n=>group['p'+n])));
     get('trialCatch').value=group.merged?'closed':'wait';
     get('trialReadStatus').textContent='已覆盖已用额和历史档位。请核对本轮起始额度、未成交的最深档位及是否退出过紫灯。';
     update();
@@ -2556,6 +2876,16 @@ function openTrial(summary) {
   };
   get('trialReload').onclick=()=>openTrial(computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr()));
   get('trialForm').onsubmit=e=>e.preventDefault();
+  if (round) {
+    get('trialPeak').value=round.peak;
+    get('trialClose').value=round.closeLevel;
+    get('trialStart').value=round.budgetUsd;
+    get('trialBlue').value=option.blue || '';
+    get('trialPast').value=String(option.past);
+    get('trialCatch').value=option.catchup;
+    if (group) get('trialRound').value=round.roundStart;
+    [20,25,30,40].forEach((n,i)=>get('trialPaid'+n).value=option.paid[i] || '');
+  }
   get('trialForm').oninput=update;
   update();
 }
@@ -2574,10 +2904,10 @@ function trialResults(r,o,s) {
   const oldExtra=!old?'—':usd(old.low)+(old.high-old.low>.005?' 至 '+usd(old.high):'');
   const memo=r.invalid?'已用额度或分档超出预算，请展开上方记录核对。':
     !r.light?'请补充回撤或远期估值。':o.completed?'本月基础已完成，仅预览未执行的紫灯档。':
-    r.deepest && r.light.code==='blue'?'本轮进过紫灯，回蓝仅保留 1 倍。':'按已结算现金和本轮剩余额度共同封顶。';
+    o.blueDone && r.light.code==='blue'?'已标记本月蓝灯额外投入。':r.deepest && r.light.code==='blue'?'本轮进过紫灯，回蓝仅保留 1 倍。':'按已结算现金和本轮剩余额度共同封顶。';
   return `<div class="two-col-grid trial-pair">
-    ${card('当前规则',r.legacy,old?.base,oldExtra,'沿用原测算口径，含未兑付短债的额度仅供参考，不代表可用现金。')}
-    ${card('新草案 · '+o.target+'%',r.light,r.base,r.invalid || !r.light?'—':usd(r.extra),memo)}
+    ${card(appState.settings.accumulate?'原策略':'当前规则',r.legacy,old?.base,oldExtra,'沿用原测算口径，含未兑付短债的额度仅供参考，不代表可用现金。')}
+    ${card((appState.settings.accumulate && o.target===15?'起步模式 · ':'对照方案 · ')+o.target+'%',r.light,r.base,r.invalid || !r.light?'—':usd(r.extra),memo)}
   </div>
   <section class="card trial">
     ${heading('本轮资金','<small>全部按美元</small>')}
@@ -2623,6 +2953,7 @@ function renderSandboxTab(s) {
   const after = s.defenseUsd + (s.coreUsd+s.satelliteUsd)*(1+sb.shock/100);
   const gap = s.allocations.map(a=>Math.max(0,(s.totalValueUsd+sb.extra)*a.targetPct/100-a.valueUsd));
   const totalGap = gap.reduce((a,b)=>a+b,0);
+  const phase = appState.settings.accumulate && previewContributions(s,appState.settings,{savings:sb.extra}).plans[1];
   return `<section class="card">${heading('长期复利模拟',nav('more','返回更多'))}
     <small>从当前总资产出发，按月末投入和年末追加估算。仅为假设，未计税费。</small>
     <div class="form-grid">${field('years','年数',sb.years)}${field('monthlyUsd','每月投入 (USD)',monthly)}${field('annualBonusUsd','每年追加 (USD)',sb.annualBonusUsd)}${field('coreCagr','假设年化 %',sb.coreCagr)}</div>
@@ -2636,8 +2967,8 @@ function renderSandboxTab(s) {
   </section>
   <section class="card">${heading('新增资金分配',nav('settings','设置目标'))}
     ${field('extra','待分配 (USD)',sb.extra)}
-    <div class="stats">${s.allocations.map((a,i)=>metric(a.label,money(totalGap?gap[i]/totalGap*sb.extra:0))).join('')}</div>
-    <small>按各类资产距目标金额的缺口比例分配，仅做测算，不写入账本。</small>
+    <div class="stats">${s.allocations.map((a,i)=>metric(a.label,money(phase?[phase.core,0,phase.defense][i]:totalGap?gap[i]/totalGap*sb.extra:0))).join('')}</div>
+    <small>${phase?'基础额以外的新增资金先补防守缺口，剩余归核心。':'按各类资产距目标金额的缺口比例分配。'}仅做测算，不写入账本。</small>
   </section>
   <details class="card"><summary>支出与资产目标测算</summary>
     <div class="form-grid">${field('annualSpend','假设年支出 (USD)',sb.annualSpend || '')}${field('drawRate','假设年提取率 %',sb.drawRate || '')}</div>
@@ -2827,7 +3158,7 @@ function openQuickQuoteModal(indexOnly = false) {
     <div class="actions"><button class="btn-outline" id="modalCancel">取消</button><button class="btn-primary" id="modalSaveQuote">保存</button></div>`,()=>{
     const preview = () => {
       const current = num('qqSpCur'), high = num('qqSpHigh'), eps = num('qqSpEps');
-      const model = indexSignal({current,high52w:high,forwardEpsConsensus:eps,epsDate:getTodayStr()},appState.settings.rules,getTodayStr());
+      const model = planSignal({current,high52w:high,forwardEpsConsensus:eps,epsDate:getTodayStr()});
       get('previewPe').textContent = high && current > high ? '最高点不能低于现值' :
         [model.pe ? '估算远期 PE '+points(model.pe)+'×' : '暂无远期估值', model.signal?.badge || '待补数据'].join(' · ');
     };
@@ -2933,7 +3264,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-start',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-plan',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
@@ -2947,6 +3278,14 @@ async function bootstrap() {
   loadPrefs();
   loadWatch();
   await loadInitialState();
+  window.addEventListener('storage',e=>{
+    if ((e.key!==STORAGE_STATE_KEY && e.key!==null) || e.storageArea!==localStorage) return;
+    if (localStorage.getItem(STORAGE_STATE_KEY)===storedVersion) return;
+    blocked=true;
+    notice('其他页面已更新本机账本，当前页已暂停写入。请先保留未保存的内容，再刷新核对。');
+    if (pendingChoice) pendingChoice();
+    updatePending();
+  });
   prepareOffline();
 
   document.addEventListener('toggle',e=>{
@@ -2960,6 +3299,8 @@ async function bootstrap() {
     get('syncPanel')?.scrollIntoView({block:'start'});
   };
   document.addEventListener('click', e=>{
+    if (e.target.closest('[data-phase]')) return phaseSetup();
+    if (e.target.closest('[data-round]')) return openRound();
     if (e.target.closest('#lightExpand')) {
       watch.open = !watch.open;
       return paintSignal();
