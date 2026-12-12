@@ -174,10 +174,19 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
       existingSigs.add(makeTxSignature(tx.date, tx.action, tx.symbol, tx.quantity, tx.amount));
     }
     for (const fl of currentState.capitalFlows || []) {
-      existingSigs.add(makeTxSignature(fl.date, 'DEPOSIT', '', 0, fl.amountUsd));
+      existingSigs.add(makeTxSignature(fl.date, fl.type === 'withdrawal' ? 'WITHDRAWAL' : 'DEPOSIT', '', 0, fl.amountUsd));
     }
     for (const dv of currentState.dividends || []) {
       if (dv.rawSig) existingSigs.add(dv.rawSig);
+    }
+
+    const oldIncome = new Map();
+    for (const dv of currentState.dividends || []) {
+      for (const sig of dv.rawSigs || []) existingSigs.add(sig);
+      if (dv.rawSig && !dv.rawSigs) oldIncome.set(dv.date + '|' + dv.symbol, dv);
+    }
+    for (const bill of currentState.tbills || []) {
+      if (bill.rawSig) existingSigs.add(bill.rawSig);
     }
 
     const newTrades = [];
@@ -204,15 +213,23 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
 
       const kind = classifySchwabAction(action, symbol, description);
       const sig = kind === 'deposit'
-        ? makeTxSignature(date, 'DEPOSIT', '', 0, Math.abs(amount))
+        ? makeTxSignature(date, amount < 0 ? 'WITHDRAWAL' : 'DEPOSIT', '', 0, Math.abs(amount))
         : makeTxSignature(date, action, symbol, quantity, amount);
 
-      if (existingSigs.has(sig)) {
+      const old = oldIncome.get(date + '|' + (symbol || 'T-BILL'));
+      const legacyMatch = old && (kind === 'tax' ? old.withholdingUsd === Math.abs(amount)
+        : ['interest', 'dividend'].includes(kind) && old.grossUsd === amount);
+      const sameBill = kind === 'tbill' && (currentState.tbills || []).some(b =>
+        !b.rawSig && b.cusip === symbol && b.purchaseDate === date && b.costUsd === Math.abs(amount));
+      if (existingSigs.has(sig) || legacyMatch || sameBill) {
         skippedDuplicates++;
         continue;
       }
 
+      existingSigs.add(sig);
+      if (new Date(date + 'T00:00:00Z').toISOString().slice(0, 10) !== date) throw new Error('请核对交易日期');
       if (kind === 'trade') {
+        if (!/^[A-Z0-9][A-Z0-9.\-]{0,11}$/.test(symbol) || !quantity || !(price || amount)) throw new Error('请核对交易代码、数量和价格');
         newTrades.push({
           id: `csv-tx-${Date.now()}-${r}`,
           date,
@@ -247,6 +264,7 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
           const estYield = cost > 0 ? (((face - cost) / cost) * (365 / days) * 100) : 4.15;
           newTbills.push({
             id: `tb-${symbol}-${mat}`,
+            rawSig: sig,
             cusip: symbol || 'TREASURY',
             purchaseDate: date,
             maturityDate: mat,
@@ -267,14 +285,15 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
           id: `div-${item.date}-${item.symbol}`,
           date: item.date,
           symbol: item.symbol,
-          sourceType: item.kind === 'interest' ? 'tbill' : (item.symbol === 'SPY' ? 'core' : 'stock'),
+          sourceType: item.kind === 'interest' ? 'tbill' : (currentState.settings?.categories?.[item.symbol] === 'core' ? 'core' : 'stock'),
           grossUsd: 0,
           withholdingUsd: 0,
           netUsd: 0,
-          rawSig: item.sig
+          rawSigs: [], rawSig: item.sig
         });
       }
       const rec = incomeMap.get(key);
+      rec.rawSigs.push(item.sig);
       if (item.kind === 'tax' || item.amount < 0) {
         rec.withholdingUsd += Math.abs(item.amount);
       } else {
@@ -312,9 +331,10 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
     const lowerSym = symRaw.toLowerCase();
     if (lowerSym.includes('account total')) continue;
     if (lowerSym.includes('cash & cash investments') || lowerSym === 'cash') {
-      schwabCashUsd = parseCurrencyNumber(line[iMv]);
+      if (/[0-9]/.test(line[iMv] || '')) schwabCashUsd = parseCurrencyNumber(line[iMv]);
       continue;
     }
+    if (!/^[A-Z0-9][A-Z0-9.\-]{0,11}$/i.test(symRaw)) throw new Error('请核对持仓代码');
     const qty = parseCurrencyNumber(line[iQty]);
     const price = parseCurrencyNumber(line[iPrice]);
     const mv = parseCurrencyNumber(line[iMv]);

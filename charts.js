@@ -7,7 +7,7 @@
    ========================================================================== */
 
 import { formatMoney } from './finance.js';
-import { getLocalDateStr } from './market-fx.js';
+const safeDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : '—';
 
 /**
  * 首页折叠图：累计投入 (阶梯虚线) vs 组合市值 (2px 实线)
@@ -19,7 +19,7 @@ export function renderInvestedVsValueSvg(snapshots, currency, fx) {
 
   const mult = currency === 'CNY' ? fx : 1;
   const pts = snapshots.map(s => ({
-    date: s.date,
+    date: safeDate(s.date),
     inv: (Number(s.investedUsd) || 0) * mult,
     val: (Number(s.valueUsd) || 0) * mult
   }));
@@ -114,13 +114,10 @@ export function renderHoldingPriceSvg(holding) {
 
   const points = [];
   for (const b of holding.buys || []) {
-    points.push({ date: b.date, price: b.price, buyUsd: b.amountUsd });
+    points.push({ date: safeDate(b.date), price: b.price, buyUsd: b.amountUsd });
   }
-  points.push({ date: getLocalDateStr(), price: holding.currentPrice, buyUsd: 0 });
-
-  if (points.length === 1) {
-    points.unshift({ date: '2026-11-10', price: holding.currentPrice * 1.04, buyUsd: 0 });
-  }
+  if (holding.quoted) points.push({ date: safeDate(holding.quoteDate), price: holding.currentPrice, buyUsd: 0 });
+  if (points.length < 2) return '<p class="muted">记录更多成交或报价后显示点位。</p>';
 
   const refPrices = points.map(p => p.price);
   if (holding.avgCostUsd > 0) refPrices.push(holding.avgCostUsd);
@@ -155,7 +152,7 @@ export function renderHoldingPriceSvg(holding) {
     const yAdd = yAt(holding.sentinelAddBelow).toFixed(1);
     refLines += `
       <line x1="${padL}" y1="${yAdd}" x2="${W - padR}" y2="${yAdd}" stroke="var(--warn)" stroke-width="1" stroke-dasharray="4 3" />
-      <text x="${W - padR + 6}" y="${Number(yAdd) + 3}" fill="var(--warn)" font-size="11" class="num">补仓线 $${holding.sentinelAddBelow.toFixed(0)}</text>
+      <text x="${W - padR + 6}" y="${Number(yAdd) + 3}" fill="var(--warn)" font-size="11" class="num">补仓线 $${Number(holding.sentinelAddBelow).toFixed(0)}</text>
     `;
   }
 
@@ -198,13 +195,13 @@ export function renderMonthlyIncomeBarsSvg(dividends, currency, fx) {
   const mult = currency === 'CNY' ? fx : 1;
   const byMonth = new Map();
   for (const d of dividends) {
-    const ym = (d.date || '').slice(0, 7);
-    if (!ym) continue;
+    const ym = safeDate(d.date).slice(0, 7);
+    if (ym === '—') continue;
     if (!byMonth.has(ym)) byMonth.set(ym, { ym, core: 0, stock: 0, tbill: 0 });
     const bucket = byMonth.get(ym);
-    const net = (Number(d.netUsd) || 0) * mult;
+    const net = Math.max(0, Number(d.netUsd) || 0) * mult;
     if (d.sourceType === 'tbill') bucket.tbill += net;
-    else if (d.sourceType === 'core' || d.symbol === 'SPY') bucket.core += net;
+    else if (d.sourceType === 'core') bucket.core += net;
     else bucket.stock += net;
   }
 

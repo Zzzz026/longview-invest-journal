@@ -188,10 +188,19 @@ export function applyLiveMarketToState(appState, liveData) {
   for (const [sym, q] of Object.entries(liveData.quotes)) {
     const existing = appState.market.quotes[sym] || {
       name: sym,
-      category: sym === 'SPY' ? 'core' : (sym === 'BIL' ? 'cash' : 'satellite')
+      category: appState.settings?.categories?.[sym] || 'satellite'
     };
+    if (!(Number.isFinite(q?.price) && q.price > 0)) continue;
+    if (liveData.fromCache || liveData.missing?.includes(sym)) {
+      if (existing.price > 0) continue;
+      existing.origin = '缓存';
+      existing.quoteDate = liveData.fromCache ? liveData.syncedDate : '';
+    } else {
+      existing.origin = '联网';
+      existing.quoteDate = liveData.syncedDate;
+    }
     existing.price = q.price;
-    if (q.dayChangePct !== null) existing.dayChangePct = q.dayChangePct;
+    existing.dayChangePct = Number.isFinite(q.dayChangePct) ? q.dayChangePct : null;
     if (q.high52w) existing.high52w = q.high52w;
     if (q.low52w) existing.low52w = q.low52w;
     if (q.peTtm) existing.peTtm = q.peTtm;
@@ -201,16 +210,19 @@ export function applyLiveMarketToState(appState, liveData) {
     changed = true;
   }
 
-  if (liveData.sp500) {
+  if (liveData.sp500 && !((liveData.fromCache || liveData.missing?.includes('标普 500')) && appState.market.sp500?.current > 0)) {
     const sp = appState.market.sp500 || {};
     sp.current = liveData.sp500.current;
     if (liveData.sp500.high52w) sp.high52w = liveData.sp500.high52w;
     sp.dayChangePct = liveData.sp500.dayChangePct;
     // 基于一致预期远期 EPS 基准动态推算实时远期 P/E
-    const epsBase = Number(sp.forwardEpsConsensus) || 280;
+    const epsBase = Number(sp.forwardEpsConsensus);
     if (epsBase > 0) {
       sp.forwardPe = Number((sp.current / epsBase).toFixed(1));
     }
+    else delete sp.forwardPe;
+    sp.indexDate = liveData.syncedDate || '';
+    sp.cached = !!liveData.fromCache || liveData.missing?.includes('标普 500');
     appState.market.sp500 = sp;
     changed = true;
   }

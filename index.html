@@ -13,40 +13,31 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- 顶栏：平台名 · 导航 · USD|CNY · 三套主色圆点 · 深浅色 · 更新时间 -->
     <header class="topbar">
       <div class="brand-wrap">
-        <span class="brand-mark" aria-hidden="true"></span>
+        <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="var(--accent)"/><path d="M6 19l6-7 4 3 6-7" fill="none" stroke="var(--accent-fg)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <h1 class="brand-title">长线手记</h1>
-        <span class="brand-sub">本机账本</span>
       </div>
-
       <nav class="nav-tabs" aria-label="主导航">
-        <button type="button" class="nav-tab active" data-tab="overview" id="navOverview">总览</button>
-        <button type="button" class="nav-tab" data-tab="detail" id="navDetail">持仓详情</button>
-        <button type="button" class="nav-tab" data-tab="income" id="navIncome">股息与利息</button>
-        <button type="button" class="nav-tab" data-tab="import" id="navImport">导入与账本</button>
-        <button type="button" class="nav-tab" data-tab="sandbox" id="navSandbox">沙盘工具</button>
+        <button type="button" class="nav-tab" data-tab="overview" id="navOverview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 3l9 7v11h-7v-7h-4v7H3Z"/></svg>总览</button>
+        <button type="button" class="nav-tab" data-tab="detail" id="navDetail"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18M5 16v-5m7 5V4m7 12V8"/></svg>持仓</button>
+        <button type="button" class="nav-tab" data-tab="import" id="navImport"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4ZM12 8v8M8 12h8"/></svg>记账</button>
+        <button type="button" class="nav-tab" data-tab="review" id="navReview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5ZM9 8h6M9 12h6M9 16h4"/></svg>复盘</button>
+        <button type="button" class="nav-tab" data-tab="more" id="navMore"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v6H4ZM14 4h6v6h-6ZM4 14h6v6H4ZM14 14h6v6h-6Z"/></svg>更多</button>
       </nav>
-
       <div class="topbar-controls">
         <div class="seg-control" role="group" aria-label="显示币种切换">
-          <button type="button" class="seg-btn active" data-curr="USD" id="btnCurrUsd">USD</button>
+          <button type="button" class="seg-btn" data-curr="USD" id="btnCurrUsd">USD</button>
           <button type="button" class="seg-btn" data-curr="CNY" id="btnCurrCny">CNY</button>
         </div>
-
-        <div class="swatch-group" role="group" aria-label="主题强调色切换" title="切换主色调：松石墨绿 / 青瓷灰青 / 深海灰蓝">
-          <button type="button" class="swatch-dot active" data-swatch="pine" id="swatchPine" style="background-color:#1D4739;" title="松石深墨绿（默认）"></button>
-          <button type="button" class="swatch-dot" data-swatch="celadon" id="swatchCeladon" style="background-color:#355C5D;" title="青瓷茶灰青"></button>
-          <button type="button" class="swatch-dot" data-swatch="slate" id="swatchSlate" style="background-color:#27445A;" title="深海岩灰蓝"></button>
-        </div>
-
+        <button type="button" class="icon-btn" id="btnMask" aria-pressed="false">遮挡</button>
         <button type="button" class="icon-btn" id="btnToggleMode">深色</button>
-        <button type="button" class="icon-btn num" id="btnLiveSync" title="只查标普 500 和汇率；持仓使用导入快照">刷新指数和汇率 ⟳</button>
-        <span class="sync-stamp num" id="syncStamp">本机账本</span>
       </div>
     </header>
-
+    <div id="privacyCover" hidden><strong>已遮挡本页内容</strong><p>点击右上角「显示」返回</p></div>
+    <div id="workspace">
+    <div class="toolbar"><span id="syncStamp" class="sync-stamp num"></span><button type="button" class="btn-link" id="btnLiveSync">刷新指数和汇率 ⟳</button></div>
+    <div id="saveNotice" class="notice-strip hidden" role="alert"></div>
     <!-- 超过 35 天未导入 CSV 自动提示条 -->
     <div id="staleNotice" class="notice-strip hidden" role="status"></div>
 
@@ -58,6 +49,7 @@
       <span id="footerQuoteInfo">持仓使用导入快照 · 指数和汇率联网更新</span>
       <span class="num" id="footerFxInfo">汇率 7.2000 · 示例基准</span>
     </footer>
+    </div>
   </div>
 
   <!-- 模态弹窗宿主 -->

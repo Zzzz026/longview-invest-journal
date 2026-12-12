@@ -165,25 +165,11 @@ export function deriveHoldings(state) {
     }
   }
 
-  // 确保核心跟踪标的 SPY / MSFT 即使 0 股也可在详情页查看
-  for (const baseSym of ['MSFT', 'SPY']) {
-    if (!map.has(baseSym)) {
-      map.set(baseSym, {
-        symbol: baseSym,
-        account: 'Demo Broker',
-        quantity: 0,
-        totalCostUsd: 0,
-        avgCostUsd: 0,
-        realizedGainUsd: 0,
-        buys: []
-      });
-    }
-  }
-
   const holdings = [];
   for (const [sym, h] of map.entries()) {
-    const q = quotes[sym] || { name: sym, category: sym === 'SPY' ? 'core' : (sym === 'BIL' ? 'cash' : 'satellite'), price: h.avgCostUsd };
-    const currentPrice = Number(q.price) || 0;
+    const q = quotes[sym] || { name: sym, category: 'satellite', price: h.avgCostUsd };
+    const quoted = Number(quotes[sym]?.price) > 0;
+    const currentPrice = quoted ? Number(q.price) : h.avgCostUsd;
     const marketValueUsd = h.quantity * currentPrice;
     const unrealizedUsd = h.quantity > 0 ? marketValueUsd - h.totalCostUsd : 0;
     const returnPct = h.totalCostUsd > 0 ? (unrealizedUsd / h.totalCostUsd) * 100 : null;
@@ -191,7 +177,8 @@ export function deriveHoldings(state) {
     holdings.push({
       ...h,
       name: q.name || sym,
-      category: q.category || 'satellite',
+      category: state.settings?.categories?.[sym] || q.category || 'satellite',
+      quoted,
       currentPrice,
       dayChangePct: q.dayChangePct ?? null,
       premarketPrice: q.premarketPrice ?? null,
@@ -225,8 +212,8 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
     const expMs = new Date(tb.maturityDate + 'T00:00:00Z').getTime();
     const nowMs = new Date(todayStr + 'T00:00:00Z').getTime();
     const daysLeft = Math.max(0, Math.round((expMs - nowMs) / 86400000));
-    const yld = (Number(tb.yieldPct) || 4.1) / 100;
-    const face = Number(tb.faceValueUsd) || 1000;
+    const yld = (Number(tb.yieldPct) || 0) / 100;
+    const face = Number(tb.faceValueUsd) || 0;
     const presentVal = face / (1 + yld * (daysLeft / 365));
     return { ...tb, daysLeft, presentValUsd: presentVal };
   });
@@ -238,8 +225,8 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
   let cashEtfUsd = 0;
 
   for (const h of holdings) {
-    if (h.category === 'core' || h.symbol === 'SPY') coreUsd += h.marketValueUsd;
-    else if (h.category === 'cash' || h.symbol === 'BIL') cashEtfUsd += h.marketValueUsd;
+    if (h.category === 'core') coreUsd += h.marketValueUsd;
+    else if (h.category === 'cash') cashEtfUsd += h.marketValueUsd;
     else satelliteUsd += h.marketValueUsd;
   }
 
@@ -303,7 +290,7 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
   const allocations = [
     {
       key: 'core',
-      label: '核心 SPY',
+      label: '核心资产',
       valueUsd: coreUsd,
       projectedUsdAfterAch: coreUsd + inTransitUsd,
       actualPct: pct(coreUsd),
@@ -313,7 +300,7 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
     },
     {
       key: 'satellite',
-      label: '卫星 MSFT',
+      label: '卫星资产',
       valueUsd: satelliteUsd,
       actualPct: pct(satelliteUsd),
       targetPct: targets.satellite,
@@ -321,7 +308,7 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
     },
     {
       key: 'cash',
-      label: inTransitUsd > 0 ? '防守短债 & 在途现金' : '防守短债 (T-bill/BIL)',
+      label: '防守与现金',
       valueUsd: defenseUsd,
       settledDefenseUsd: defenseUsd - inTransitUsd,
       actualPct: pct(defenseUsd),
@@ -335,8 +322,9 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
   }));
 
   // 穿透核心指数后的卫星个股总敞口
-  const coreSatWeight = (Number(state.settings?.coreSatWeightPct) || 6.5) / 100;
-  const satDirectUsd = holdings.find(h => h.symbol === 'MSFT')?.marketValueUsd || 0;
+  const coreSatWeight = (Number(state.settings?.coreSatWeightPct) || 0) / 100;
+  const focus = state.settings?.focusSymbol || holdings.find(h => h.category === 'satellite' && h.quantity > 0)?.symbol;
+  const satDirectUsd = holdings.find(h => h.symbol === focus)?.marketValueUsd || 0;
   const satViaCoreUsd = coreUsd * coreSatWeight;
   const satViaCoreAfterAchUsd = (coreUsd + inTransitUsd) * coreSatWeight;
   const lookThroughSatPct = totalValueUsd > 0 ? ((satDirectUsd + satViaCoreUsd) / totalValueUsd) * 100 : 0;
@@ -367,7 +355,7 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
     xirrCny,
     monthNumber,
     allocations,
-    satDirectUsd,
+    focus, satDirectUsd,
     lookThroughSatPct,
     lookThroughAfterAchPct
   };
@@ -377,68 +365,19 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
  * 标普 500 不对称五色红绿灯判定引擎
  * 往下看距 52 周高点跌幅 (-10% / -20%)；往上看远期 P/E (24x / 26x)
  */
-export function evaluateTrafficLight(sp500) {
-  const cur = Number(sp500?.current) || 7047;
-  const high = Number(sp500?.high52w) || 7816;
-  const epsConsensus = Number(sp500?.forwardEpsConsensus) || 280;
-  const fpe = Number(sp500?.forwardPe) || Number((cur / epsConsensus).toFixed(1));
-  const drawdownPct = high > 0 ? ((cur - high) / high) * 100 : 0;
-
-  if (drawdownPct <= -20) {
-    return {
-      code: 'purple',
-      badge: '紫灯 · 深熊重仓区',
-      dotColor: '#7C3AED',
-      drawdownPct,
-      forwardPe: fpe,
-      forwardEpsConsensus: epsConsensus,
-      actionRule: '当月工资 100% 买核心指数 ETF ＋ 美债池 Direct T-Bills 分批全部打光重仓抄底'
-    };
-  }
-  if (drawdownPct <= -10) {
-    return {
-      code: 'blue',
-      badge: '蓝灯 · 回调折价区',
-      dotColor: '#2563EB',
-      drawdownPct,
-      forwardPe: fpe,
-      forwardEpsConsensus: epsConsensus,
-      actionRule: '当月工资 100% 买核心指数 ETF ＋ 分批动用美债池提至 1.5x–2x（起步美债池 $0 时正常买工资）'
-    };
-  }
-  if (fpe > 26) {
-    return {
-      code: 'red',
-      badge: '红灯 · 极端泡沫区',
-      dotColor: '#DC2626',
-      drawdownPct,
-      forwardPe: fpe,
-      forwardEpsConsensus: epsConsensus,
-      actionRule: '新钱暂停买核心指数 ETF（100% 进短债池）；存量 SPY 适度止盈 5%–10%锁入 Direct T-Bills'
-    };
-  }
-  if (fpe >= 24) {
-    return {
-      code: 'yellow',
-      badge: '黄灯 · 估值偏热区',
-      dotColor: '#D97706',
-      drawdownPct,
-      forwardPe: fpe,
-      forwardEpsConsensus: epsConsensus,
-      actionRule: '存量一股不卖；当月新增定投金 50% 买核心指数 ETF ＋ 50% 转入短债池攒弹药'
-    };
-  }
-
-  const nearBlue = drawdownPct <= -9.0;
-  return {
-    code: 'green',
-    badge: nearBlue ? '绿/蓝临界 · 准折价区' : '绿灯 · 常态定投区',
-    dotColor: nearBlue ? '#0D9488' : '#15803D',
-    drawdownPct,
-    forwardPe: fpe,
-    forwardEpsConsensus: epsConsensus,
-    actionRule: nearBlue
-      ? '回撤紧贴 −10% 门槛：按月度计划正常定投核心指数 ETF，留意蓝灯加仓窗口'
-      : '按月度定投日机械买入核心指数 ETF，保持纪律不择时'
-  };
+export function evaluateTrafficLight(sp500, rules = {}) {
+  const cur = Number(sp500?.current);
+  const high = Number(sp500?.high52w);
+  const eps = Number(sp500?.forwardEpsConsensus);
+  const pe = eps > 0 ? cur / eps : Number(sp500?.forwardPe);
+  if (!(cur > 0 && high >= cur && pe > 0 && Number.isFinite(pe))) return null;
+  const drawdownPct = (cur / high - 1) * 100;
+  const { dip = 10, deep = 20, warm = 24, hot = 26 } = rules;
+  const [code, badge, dotColor, actionRule] =
+    drawdownPct <= -deep + 1e-9 ? ['purple', '紫灯', '#7C3AED', '深度回撤，复核分批投入计划'] :
+    drawdownPct <= -dip + 1e-9 ? ['blue', '蓝灯', '#2563EB', '回撤达到阈值，查看备用资金计划'] :
+    pe > hot ? ['red', '红灯', '#DC2626', '暂停新增核心投入，复核防守配置'] :
+    pe >= warm ? ['yellow', '黄灯', '#D97706', '新增资金按计划分流至核心与防守'] :
+    ['green', '绿灯', '#15803D', '按本月计划执行'];
+  return { code, badge, dotColor, actionRule, drawdownPct, forwardPe: pe };
 }

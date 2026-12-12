@@ -35,29 +35,19 @@ const STORAGE_STATE_KEY = 'longview_private_ledger_v1';
 const STORAGE_PREFS_KEY = 'longview_ui_prefs_v1';
 
 const ui = {
-  tab: 'overview',          // 'overview' | 'detail' | 'income' | 'import' | 'sandbox'
-  selectedSymbol: 'MSFT',
+  tab: 'overview', selectedSymbol: '', period: '',
   currency: 'USD',          // 'USD' | 'CNY'
   mode: 'light',            // 'light' | 'dark'
   accent: 'pine',           // 'pine' | 'celadon' | 'slate'
   liveHoldingsQuotes: false,
   showHomeChart: false,     // 默认隐藏首页趋势图（遵从用户偏好）
-  showRuleTable: false,
-  chartRange: 'ALL',
   fxInfo: { rate: 7.20, asOf: '01-15', source: '示例基准' },
   liveSync: { status: 'idle', time: '', source: '', includesHoldings: false },
   csvPreview: null,
   csvError: null,
   backupStatus: '',
   gistSync: { busy: false, status: '', tone: 'muted' },
-  sandbox: {
-    years: 5,
-    monthlyUsd: 450,
-    annualBonusUsd: 1500,
-    coreCagr: 10,
-    satCagr: 14,
-    tbillYield: 4.1
-  }
+  sandbox: { years: 5, monthlyUsd: null, annualBonusUsd: 0, coreCagr: 5, extra: 0, shock: -20, fxShock: 0 }
 };
 
 let baseServerState = null;
@@ -68,6 +58,7 @@ function loadPrefs() {
     const raw = localStorage.getItem(STORAGE_PREFS_KEY);
     if (raw) {
       const p = JSON.parse(raw);
+      if (Array.isArray(p.sections)) ui.sections = [...new Set(p.sections)];
       if (p.currency === 'USD' || p.currency === 'CNY') ui.currency = p.currency;
       if (p.mode === 'light' || p.mode === 'dark') ui.mode = p.mode;
       if (['pine', 'celadon', 'slate'].includes(p.accent)) ui.accent = p.accent;
@@ -80,12 +71,13 @@ function loadPrefs() {
 function savePrefs() {
   try {
     localStorage.setItem(STORAGE_PREFS_KEY, JSON.stringify({
+      ...JSON.parse(localStorage.getItem(STORAGE_PREFS_KEY) || '{}'), sections: ui.sections,
       currency: ui.currency,
       mode: ui.mode,
       accent: ui.accent,
       allowHoldingSymbolRequests: ui.liveHoldingsQuotes
     }));
-  } catch (_) {}
+  } catch (_) { notice('偏好未保存，请检查浏览器存储权限。'); }
 }
 
 function applyThemeAttributes() {
@@ -93,32 +85,54 @@ function applyThemeAttributes() {
   document.documentElement.setAttribute('data-accent', ui.accent);
 }
 
+function notice(message = '') {
+  const bar = document.getElementById('saveNotice');
+  bar.textContent = message;
+  bar.classList.toggle('hidden', !message);
+}
+
+let blocked = false;
+let storedVersion = null;
+function storeLedger(next) {
+  if (localStorage.getItem(STORAGE_STATE_KEY) !== storedVersion) {
+    blocked = true;
+    notice('其他页面已更新账本，已暂停写入。请先导出当前页面的修改，再刷新核对。');
+    throw new Error('本机账本已变化，请刷新后核对。');
+  }
+  const serialized = JSON.stringify(next);
+  localStorage.setItem(STORAGE_STATE_KEY, serialized);
+  storedVersion = serialized;
+}
+
 function saveState() {
   try {
-    localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(appState));
-  } catch (_) {}
+    if (blocked) throw new Error();
+    storeLedger(appState);
+    notice();
+    return true;
+  } catch (_) {
+    if (!blocked) notice('保存失败。更改仅在本页有效，请先导出备份，再检查本机存储。');
+    return false;
+  }
 }
 
 async function loadInitialState() {
-  let serverJson = window.__INLINE_PORTFOLIO_DATA__ || null;
-  if (!serverJson) {
+  try {
     const res = await fetch('./portfolio.json', { cache: 'no-cache' });
-    serverJson = await res.json();
+    if (!res.ok) throw new Error();
+    baseServerState = await res.json();
+  } catch (_) {
+    notice('空白模板暂时不可用，请检查连接后刷新。已保留本机账本。');
+    throw new Error('无法读取模板');
   }
-  baseServerState = JSON.parse(JSON.stringify(serverJson));
-
-  let local = null;
+  appState = structuredClone(baseServerState);
   try {
     const raw = localStorage.getItem(STORAGE_STATE_KEY);
-    if (raw) local = JSON.parse(raw);
-  } catch (_) {}
-
-  // A new bundled template must not replace a ledger that was imported here.
-  if (local) {
-    appState = local;
-  } else {
-    appState = JSON.parse(JSON.stringify(serverJson));
-    saveState();
+    storedVersion = raw;
+    if (raw !== null) appState = prepareBackup(raw);
+  } catch (_) {
+    blocked = true;
+    notice('无法读取原账本，已停止自动保存。请检查浏览器存储，勿覆盖原始数据。');
   }
 }
 
@@ -132,7 +146,7 @@ function prepareBackup(json) {
     throw new Error('文件格式不符，请选择长线手记导出的账本 JSON。');
   }
   const next = {
-    ...baseServerState, ...backup,
+    ...structuredClone(baseServerState), ...backup,
     settings: {
       ...baseServerState.settings, ...backup.settings,
       coreSatWeightPct: backup.settings.coreSatWeightPct ?? backup.settings.spymNvdaWeightPct ?? 0
@@ -148,6 +162,10 @@ function prepareBackup(json) {
       || !['asOf', 'fxAsOf'].every(key => typeof next.market[key] === 'string')) {
     throw new Error('账本结尾或设置不完整，请保留原文件并重新导出。');
   }
+  if ((next.journal != null && (!Array.isArray(next.journal) || !next.journal.every(isRecord))) ||
+      (next.planLog != null && !isRecord(next.planLog)) ||
+      (next.settings.categories != null && !isRecord(next.settings.categories)) ||
+      (next.settings.rules != null && !isRecord(next.settings.rules))) throw new Error('请核对手记和配置格式');
   computePortfolioSummary(next, ui.fxInfo.rate, getTodayStr());
   return next;
 }
@@ -171,22 +189,23 @@ function escapeHtml(str) {
 /* ==========================================================================
    视图渲染总入口
    ========================================================================== */
-function renderApp() {
+function renderApp(reason) {
   if (!appState) return;
   const todayStr = getTodayStr();
   const summary = computePortfolioSummary(appState, ui.fxInfo.rate, todayStr);
-  const signal = evaluateTrafficLight(appState.market?.sp500);
+  const signal = evaluateTrafficLight(appState.market?.sp500, appState.settings.rules);
 
   // 顶部栏状态同步
   document.querySelectorAll('.nav-tab').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.tab === ui.tab);
+    const chosen = btn.dataset.tab === (['settings','sandbox','income'].includes(ui.tab) ? 'more' : ui.tab);
+    btn.classList.toggle('active',chosen);
+    btn.setAttribute('aria-current',chosen ? 'page' : 'false');
   });
   document.querySelectorAll('[data-curr]').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.curr === ui.currency);
+    btn.setAttribute('aria-pressed',String(btn.dataset.curr === ui.currency));
   });
-  document.querySelectorAll('[data-swatch]').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.swatch === ui.accent);
-  });
+
   const modeBtn = document.getElementById('btnToggleMode');
   if (modeBtn) modeBtn.textContent = ui.mode === 'light' ? '深色' : '浅色';
 
@@ -230,7 +249,7 @@ function renderApp() {
   if (footerQuote) {
     footerQuote.textContent = holdingsLiveActive
       ? '持仓与指数联网更新（仅发本地代码） · 本机账本'
-      : '持仓使用导入快照 · 指数和汇率联网更新';
+      : '持仓使用本机报价 · 指数和汇率联网更新';
   }
 
   // 检查是否超过 35 天未导入/更新（规范 5.4）
@@ -257,7 +276,14 @@ function renderApp() {
     footerFx.textContent = `汇率 ${ui.fxInfo.rate.toFixed(4)} (${ui.fxInfo.source}) · ${fxDate}`;
   }
 
+  if (reason === 'refresh' && (['import','settings','review','sandbox'].includes(ui.tab) || document.activeElement?.matches('textarea,input,select'))) return;
   const main = document.getElementById('mainView');
+  if (get('btnJumpImport')) get('btnJumpImport').onclick = () => navigate('import');
+  if (['review','more','settings'].includes(ui.tab)) {
+    main.innerHTML = ui.tab === 'review' ? renderReview(summary) : ui.tab === 'more' ? renderMore() : renderSettings(summary);
+    bindTools(summary);
+    return;
+  }
   if (ui.tab === 'overview') {
     main.innerHTML = renderOverviewTab(summary, signal, todayStr);
     bindOverviewEvents(summary);
@@ -275,365 +301,126 @@ function renderApp() {
     bindSandboxEvents(summary);
   }
 
-  const jumpBtn = document.getElementById('btnJumpImport');
-  if (jumpBtn) {
-    jumpBtn.addEventListener('click', () => {
-      ui.tab = 'import';
-      renderApp();
-    });
-  }
+  document.querySelectorAll('.data-table').forEach(table=>{
+    const headings=[...table.querySelectorAll('th')].map(th=>th.textContent);
+    table.querySelectorAll('tbody tr').forEach(row=>[...row.cells].forEach((td,i)=>{
+      if (td.colSpan===1) td.dataset.label=headings[i];
+    }));
+  });
 }
 
 /* ==========================================================================
    1. 首页（总览）— 严格遵循《设计规范 v1》5.1 + 默认隐藏趋势图
    ========================================================================== */
-function renderOverviewTab(summary, signal, todayStr) {
-  const isCny = ui.currency === 'CNY';
-  const mvDisp = isCny ? summary.totalValueCny : summary.totalValueUsd;
-  const invDisp = isCny ? summary.investedCnyHistorical : summary.investedUsd;
-  const retDisp = isCny ? summary.totalReturnCny : summary.totalReturnUsd;
-  const retPct = isCny ? summary.totalReturnPctCny : summary.totalReturnPctUsd;
-  const retClass = retDisp > 0.005 ? 'gain' : (retDisp < -0.005 ? 'loss' : 'muted');
+const groups = { core: '核心资产', satellite: '卫星资产', cash: '防守资产' };
+const money = (value, sign = false) => formatMoney(convertDisplay(Number(value)), ui.currency, sign);
+const tone = value => value > 0 ? 'gain' : value < 0 ? 'loss' : 'muted';
+const esc = escapeHtml;
+const nav = (tab, label, cls = 'btn-link') => `<button type="button" class="${cls}" data-go="${tab}">${label}</button>`;
+const heading = (title, right = '') => `<div class="card-header"><h2 class="card-title">${title}</h2>${right}</div>`;
+const metric = (title, value, cls = '') => `<div><div class="metric-label">${title}</div><strong class="metric-mid num ${cls}">${value}</strong></div>`;
+const field = (id, title, value = '', type = 'number', attrs = '') => `<label><span class="field-label">${title}</span><input class="input-field" id="${id}" type="${type}" value="${esc(value)}" ${type === 'number' ? 'step="any"' : ''} ${attrs}></label>`;
+const get = id => document.getElementById(id);
+const value = id => get(id).value.trim();
+const num = id => Number(value(id));
+const active = summary => summary.holdings.filter(h => h.quantity > 1e-8);
+const monthKey = () => getTodayStr().slice(0, 7);
+const cycleForMonth = () => {
+  const old = appState.monthlyCycle || {};
+  const key = monthKey();
+  const prev = old.cycleKey || old.dueDate?.slice(0, 7);
+  const current = !prev || prev === key;
+  const day = Math.min(new Date(+key.slice(0, 4), +key.slice(5), 0).getDate(), appState.settings.monthlyDcaDay || 15);
+  return {
+    ...old, cycleKey: key, dueDate: current && old.dueDate || key + '-' + String(day).padStart(2, '0'),
+    plannedUsd: (current && old.plannedUsd) || appState.settings.monthlyDcaAmountUsd || 0,
+    completed: current && !!old.completed, completedAt: current ? old.completedAt : null,
+    actualFillPrice: current ? old.actualFillPrice : null,
+    todos: (old.todos || []).map(t => ({ ...t, done: current && !!t.done }))
+  };
+};
 
-  const xirrObj = isCny ? summary.xirrCny : summary.xirrUsd;
-  let xirrHtml = '—';
-  let xirrNote = `定投第 ${summary.monthNumber} 个月`;
-  if (xirrObj) {
-    if (xirrObj.spanDays < 45) {
-      xirrHtml = `<span class="num muted" title="建仓未满45天，短期波动年化放大仅供参考">${formatPct(retPct, 1)}</span>`;
-      xirrNote = `定投第 ${summary.monthNumber} 个月 (累计期回报)`;
-    } else {
-      const cls = xirrObj.ratePct >= 0 ? 'gain' : 'loss';
-      xirrHtml = `<span class="num ${cls}">${formatPct(xirrObj.ratePct, 1)}</span>`;
-    }
-  }
-
-  const cnySplitHtml = isCny
-    ? `<div class="metric-sub num">资产贡献 ${formatPct(summary.assetContribPct, 1)} · 汇率贡献 ${formatPct(summary.fxContribPct, 1)}</div>`
-    : `<div class="metric-sub num">持仓市值 ${formatMoney(summary.coreUsd + summary.satelliteUsd + summary.cashEtfUsd + summary.tbillValueUsd, 'USD')} · 现金/在途 ${formatMoney(summary.totalCashUsd, 'USD')}</div>`;
-
-  // 单色系深浅分段总览条
-  const pCore = summary.allocations[0].actualPct;
-  const pSat = summary.allocations[1].actualPct;
-  const pCash = summary.allocations[2].actualPct;
-
-  // 定投逾期检测（规范 5.1 #4）
-  const cycle = appState.monthlyCycle || {};
-  const dueDate = cycle.dueDate || '2026-12-15';
-  const overdueDays = !cycle.completed
-    ? Math.floor((new Date(todayStr + 'T00:00:00Z') - new Date(dueDate + 'T00:00:00Z')) / 86400000)
-    : 0;
-  const isOverdue = overdueDays > 0;
-
-  // 组装配置 vs 目标行
-  const allocRowsHtml = summary.allocations.map((a, idx) => {
-    const barColors = ['var(--accent)', 'var(--accent-mid)', 'var(--accent-soft)'];
-    const diffStr = formatPct(a.diffPct, 1);
-    const diffCls = a.isWarn ? 'warn-text' : 'muted';
-    let extraTag = '';
-    if (a.key === 'core' && summary.inTransitUsd > 0) {
-      extraTag = `<span class="muted" style="font-size:11.5px;">（在途建仓后 → ${a.projectedPctAfterAch.toFixed(1)}%）</span>`;
-    }
-    return `
-      <div>
-        <div class="alloc-row-head">
-          <span>${escapeHtml(a.label)} ${extraTag}</span>
-          <span class="num">
-            <strong>${a.actualPct.toFixed(1)}%</strong>
-            <span class="muted"> / 目标 ${a.targetPct}%</span>
-            <span class="${diffCls}" style="margin-left:6px;">${diffStr}</span>
-          </span>
-        </div>
-        <div class="alloc-track">
-          <div class="alloc-fill" style="width:${Math.min(100, a.actualPct).toFixed(1)}%; background-color:${barColors[idx]};"></div>
-          <div class="alloc-target-tick" style="left:${Math.min(99.5, a.targetPct)}%;" title="目标占比 ${a.targetPct}%"></div>
-        </div>
-      </div>
-    `;
+function overviewHoldings(summary, details = false) {
+  const list = active(summary);
+  if (!list.length) return `<p class="muted">尚无持仓记录。${nav('import','导入交易或手动记账 →')}</p>`;
+  return list.map(h => {
+    const q = appState.market.quotes[h.symbol] || {};
+    const weight = summary.totalValueUsd > 0 ? h.marketValueUsd / summary.totalValueUsd * 100 : 0;
+    const origin = h.quoted ? [q.origin || '账本报价', q.quoteDate].filter(Boolean).join(' · ') : '按成本暂估';
+    const daily = details && h.dayChangePct != null && h.quoted;
+    return `<button class="position" data-open-sym="${esc(h.symbol)}">
+      <span><strong>${esc(h.symbol)}</strong><small>${groups[h.category] || '未分类'} · ${weight.toFixed(1)}%</small></span>
+      <span>${money(h.marketValueUsd)}<small>市值 · ${formatQty(h.quantity)} 股</small></span>
+      <span>${money(h.currentPrice)}<small>${esc(origin)}</small></span>
+      <span class="${tone(h.quoted && h.returnPct)}">${h.quoted ? formatPct(h.returnPct) : '—'}<small>持仓回报</small></span>
+      ${details ? `<span class="${tone(daily && h.dayChangePct)}">${daily ? formatPct(h.dayChangePct,2) : '—'}<small>当日涨跌</small></span>` : ''}
+    </button>`;
   }).join('');
+}
 
-  // 持仓列表（首页严格不显示当日涨跌）
-  const holdingRowsHtml = summary.holdings.map(h => {
-    const weightPct = summary.totalValueUsd > 0 ? (h.marketValueUsd / summary.totalValueUsd) * 100 : 0;
-    const retText = h.returnPct !== null ? formatPct(h.returnPct, 1) : '—';
-    const rCls = h.returnPct === null ? 'muted' : (h.returnPct >= 0 ? 'gain' : 'loss');
-    const avgPriceStr = h.quantity > 0
-      ? `${formatMoney(convertDisplay(h.avgCostUsd), ui.currency)} → ${formatMoney(convertDisplay(h.currentPrice), ui.currency)}`
-      : `待建仓 → ${formatMoney(convertDisplay(h.currentPrice), ui.currency)}`;
-
-    let sentinelHtml = '';
-    if (h.symbol === 'MSFT' && h.sentinelAddBelow && h.sentinelTrimAbove) {
-      const lo = h.sentinelAddBelow;
-      const hi = h.sentinelTrimAbove;
-      const pos = Math.max(2, Math.min(98, ((h.currentPrice - lo) / (hi - lo)) * 100));
-      sentinelHtml = `
-        <div class="sentinel-meter num">
-          <span>补仓 $${lo}</span>
-          <span class="sentinel-rail"><span class="sentinel-dot" style="left:${pos.toFixed(1)}%;"></span></span>
-          <span>抽本 $${hi}</span>
-        </div>
-      `;
-    } else if (h.symbol === 'SPY' && summary.inTransitUsd > 0 && h.quantity === 0) {
-      sentinelHtml = `<div class="muted" style="font-size:11px; margin-top:2px;">券商在途资金 ${formatMoney(convertDisplay(summary.inTransitUsd), ui.currency)} 到账即买</div>`;
-    }
-
-    return `
-      <tr class="clickable-row" data-open-sym="${h.symbol}">
-        <td>
-          <div><strong class="num">${escapeHtml(h.symbol)}</strong> <span class="tag-pill" style="margin-left:5px;">${escapeHtml(h.account)}</span></div>
-          ${sentinelHtml}
-        </td>
-        <td class="align-right num">${formatQty(h.quantity)}</td>
-        <td class="align-right num">${avgPriceStr}</td>
-        <td class="align-right num">${formatMoney(convertDisplay(h.marketValueUsd), ui.currency)}</td>
-        <td class="align-right num ${rCls}">${retText}</td>
-        <td class="align-right num">${weightPct.toFixed(1)}%</td>
-      </tr>
-    `;
-  }).join('');
-
-  // 现金/在途附加行
-  const cashRowsHtml = (appState.cashBalances || [])
-    .filter(c => Number(c.amountUsd) > 0)
-    .map(c => {
-      const w = summary.totalValueUsd > 0 ? (c.amountUsd / summary.totalValueUsd) * 100 : 0;
-      const badgeCls = c.status === 'in_transit' ? 'tag-accent' : '';
-      return `
-        <tr>
-          <td>
-            <span class="num">USD 现金</span>
-            <span class="tag-pill ${badgeCls}" style="margin-left:5px;">${escapeHtml(c.account)}</span>
-            <div class="muted" style="font-size:11px; margin-top:2px;">${escapeHtml(c.label)}</div>
-          </td>
-          <td class="align-right num">—</td>
-          <td class="align-right num muted">1.00 → 1.00</td>
-          <td class="align-right num">${formatMoney(convertDisplay(c.amountUsd), ui.currency)}</td>
-          <td class="align-right num muted">0.0%</td>
-          <td class="align-right num">${w.toFixed(1)}%</td>
-        </tr>
-      `;
-    }).join('');
-
-  // T-bill 模块（双池分离 + 30 天内到期高亮）
-  const bPoolProgressPct = Math.min(100, ((summary.tbillValueUsd) / 1000) * 100);
-  const tbillRowsHtml = summary.tbills.length > 0
-    ? summary.tbills.map(tb => {
-        const soon = tb.daysLeft <= 30;
-        return `
-          <tr class="${soon ? 'expiring-soon' : ''}">
-            <td class="num">${escapeHtml(tb.cusip)}</td>
-            <td class="num">${escapeHtml(tb.maturityDate)}</td>
-            <td class="align-right num">${formatMoney(convertDisplay(tb.faceValueUsd), ui.currency)}</td>
-            <td class="align-right num">${Number(tb.yieldPct).toFixed(2)}%</td>
-            <td class="align-right num ${soon ? 'warn-text' : ''}">${tb.daysLeft} 天</td>
-            <td class="align-right">${soon ? '<span class="tag-pill tag-warn">到期后续滚或蓝/紫灯转 SPY</span>' : '<span class="tag-pill">Auto Roll 持有中</span>'}</td>
-          </tr>
-        `;
-      }).join('')
-    : `
-      <tr>
-        <td colspan="6" class="muted" style="text-align:center; padding:14px 8px; font-size:12px;">
-          当前 B 池 Direct T-Bills 持仓 $0.00 · 待年中/年度奖金金（30% 分流）或黄/红灯止盈凑满 <span class="num">$1,000</span> 整数倍后，于券商国债通道 Auctions 认购（原生 0% 预扣税）
-        </td>
-      </tr>
-    `;
-
-  return `
-    <!-- 核心数字区（三列 + 单色分段条 + 可选折叠曲线） -->
-    <section class="card">
-      <div class="hero-grid">
-        <div class="hero-primary">
-          <div class="metric-label">
-            <span>组合总资产 (${ui.currency})</span>
-            <button type="button" class="btn-link" id="btnQuickQuote" style="margin-left:6px;">更新价格</button>
-          </div>
-          <div class="metric-hero num">${formatMoney(mvDisp, ui.currency)}</div>
-          ${cnySplitHtml}
-        </div>
-
-        <div>
-          <div class="metric-label">累计净投入 & 总回报</div>
-          <div class="metric-mid num">${formatMoney(invDisp, ui.currency)}</div>
-          <div class="metric-sub num ${retClass}">
-            ${formatMoney(retDisp, ui.currency, true)} (${formatPct(retPct, 1)})
-          </div>
-        </div>
-
-        <div>
-          <div class="metric-label" style="justify-content:space-between;">
-            <span>年化回报 (XIRR)</span>
-            <button type="button" class="btn-link" id="btnToggleChart">${ui.showHomeChart ? '收起走势 ▴' : '走势曲线 ▾'}</button>
-          </div>
-          <div class="metric-mid">${xirrHtml}</div>
-          <div class="metric-sub num">${xirrNote}</div>
-        </div>
+function renderOverviewTab(s, signal, today) {
+  const cny = ui.currency === 'CNY';
+  const invested = cny ? s.investedCnyHistorical : s.investedUsd;
+  const profit = cny ? s.totalReturnCny : s.totalReturnUsd;
+  const ret = cny ? s.totalReturnPctCny : s.totalReturnPctUsd;
+  const xirr = cny ? s.xirrCny : s.xirrUsd;
+  const hasCost = invested > 0;
+  const cycle = cycleForMonth();
+  const days = Math.round((Date.parse(cycle.dueDate) - Date.parse(today)) / 86400000);
+  const colors = ['var(--accent)', 'var(--accent-mid)', 'var(--accent-soft)'];
+  const goal = Number(appState.settings.goalUsd);
+  const total = s.totalValueUsd;
+  const period = cycle.completed ? '已完成' : days < 0 ? `已过计划日 ${-days} 天` : days ? `还有 ${days} 天` : '今天';
+  const sp = appState.market.sp500 || {};
+  const r = appState.settings.rules || {};
+  const welcome = !total && !appState.transactions.length && !appState.capitalFlows.length;
+  const hero = `${lastEntry ? '<div class="split">已记入本页账本<button class="btn-link" data-undo>撤销刚才的记录</button></div>' : ''}<section class="card hero">
+    <div class="hero-grid">
+      <div class="hero-primary"><div class="metric-label">组合总资产 · ${ui.currency}</div>
+        <div class="metric-hero">${money(total)}</div>
+        <div class="metric-sub">${hasCost ? `累计回报 <b class="${tone(profit)}">${formatMoney(profit,ui.currency,true)}（${formatPct(ret)}）</b>` : '补齐出入金记录后显示回报'}</div>
       </div>
-
-      <!-- 单色阶梯总览条 -->
-      <div class="overview-bar-wrap">
-        <div class="stacked-bar">
-          <div class="stacked-seg" style="width:${pCore.toFixed(1)}%; background-color:var(--accent);" title="核心 SPY ${pCore.toFixed(1)}%"></div>
-          <div class="stacked-seg" style="width:${pSat.toFixed(1)}%; background-color:var(--accent-mid);" title="卫星 MSFT ${pSat.toFixed(1)}%"></div>
-          <div class="stacked-seg" style="width:${pCash.toFixed(1)}%; background-color:var(--accent-soft);" title="短债与在途现金 ${pCash.toFixed(1)}%"></div>
-        </div>
-        <div class="stacked-legend num">
-          <span class="legend-item"><i class="legend-swatch" style="background:var(--accent)"></i>核心 SPY ${pCore.toFixed(1)}%</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-mid)"></i>卫星 MSFT ${pSat.toFixed(1)}%</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-soft)"></i>防守短债/在途 ${pCash.toFixed(1)}%</span>
-        </div>
-      </div>
-
-      <!-- 默认收起的累计投入 vs 市值曲线（点击才展开） -->
-      <div class="chart-collapse ${ui.showHomeChart ? '' : 'hidden'}">
-        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:6px;">
-          <span class="card-subtitle">累计投入（虚线阶梯） vs 组合市值（实线）</span>
-          <span class="card-subtitle num">仅保留横向参考线 · 零日内噪音</span>
-        </div>
-        <div class="svg-chart-wrap">
-          ${renderInvestedVsValueSvg(appState.historySnapshots, ui.currency, ui.fxInfo.rate)}
-        </div>
-      </div>
-    </section>
-
-    <!-- 左右两栏：配置 vs 目标 | 本月定投 & 红绿灯指令卡 -->
-    <div class="two-col-grid">
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">配置 vs 目标</h2>
-          <span class="card-subtitle">竖线为长期目标 · 偏离超 ±${appState.settings?.deviationWarnPct || 5}% 提醒</span>
-        </div>
-        <div class="alloc-list">
-          ${allocRowsHtml}
-        </div>
-        <div class="footnote-box">
-          穿透敞口：当前卫星个股直持占比 <span class="num">${summary.lookThroughSatPct.toFixed(1)}%</span>（含核心指数内约 <span class="num">${appState.settings.coreSatWeightPct || 6.5}%</span> 穿透权重），随后续月度定投自然稀释。
-        </div>
-      </section>
-
-      <section class="card-accent ${isOverdue ? 'card-warn' : ''}">
-        <div class="card-header" style="margin-bottom:10px;">
-          <div>
-            <h2 class="card-title">本月定投 · <span class="num">${escapeHtml(dueDate)}</span></h2>
-            <div class="card-subtitle">固定每月 15 日 22:45 手动执行 ${isOverdue ? `<strong class="warn-text num">· 已逾期 ${overdueDays} 天</strong>` : ''}</div>
-          </div>
-          <div class="num" style="font-size:15px; font-weight:500;">
-            ${formatMoney(convertDisplay(cycle.plannedUsd || 450), ui.currency)}
-          </div>
-        </div>
-
-        <!-- 不对称五色红绿灯状态条 -->
-        <div class="signal-banner">
-          <div>
-            <span class="signal-dot" style="background-color:${signal.dotColor};"></span>
-            <strong>${escapeHtml(signal.badge)}</strong>
-          </div>
-          <div class="num muted">
-            回撤 ${formatPct(signal.drawdownPct, 1, false)} · 远期PE ${signal.forwardPe.toFixed(1)}x
-            <button type="button" class="btn-link" id="btnToggleRules" style="margin-left:5px;">规则</button>
-          </div>
-        </div>
-        <div class="eps-meta-row">
-          <span class="num">远期 P/E 基于标普一致预期 EPS $${Number(signal.forwardEpsConsensus || 280).toFixed(1).replace(/\.0$/, '')} 推算</span>
-          <button type="button" class="btn-link" id="btnEditSpEps">季报后调整 EPS 基准</button>
-        </div>
-        <div class="muted" style="font-size:12px; margin-bottom:8px;">
-          指令：${escapeHtml(signal.actionRule)}
-        </div>
-
-        ${ui.showRuleTable ? `
-          <div style="background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:8px 10px; margin-bottom:10px; font-size:11.5px; line-height:1.6;">
-            <div><strong>🔴 红灯 (远期PE &gt; 26x)</strong>：新钱停买 SPY 全进短债；存量削 5%–10% 锁盈</div>
-            <div><strong>🟡 黄灯 (远期PE 24–26x)</strong>：存量不卖；当月新钱 50% SPY + 50% 短债</div>
-            <div><strong>🟢 绿灯 (回撤 0~−10% 且 PE&lt;24x)</strong>：每月 15 日月度资金 100% 机械买 SPY</div>
-            <div><strong>🔵 蓝灯 (距高点跌 −10%~−20%)</strong>：月度资金全买 + 分批动用美债池提至 1.5x–2x</div>
-            <div><strong>🟣 紫灯 (距高点跌 −20%+)</strong>：月度资金全买 + 美债池分批全部打光重仓抄底</div>
-          </div>
-        ` : ''}
-
-        <!-- 手动待办清单 -->
-        <div class="todo-list">
-          ${(cycle.todos || []).map((td, idx) => `
-            <label class="todo-item ${td.done ? 'done' : ''}">
-              <input type="checkbox" data-todo-idx="${idx}" ${td.done ? 'checked' : ''} />
-              <span>${escapeHtml(td.text)}</span>
-            </label>
-          `).join('')}
-        </div>
-
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
-          ${cycle.completed
-            ? `<span class="num gain" style="font-size:12px;">✓ 本月已完成 (${escapeHtml(cycle.completedAt || '')}${cycle.actualFillPrice ? ` · SPY 成交 $${Number(cycle.actualFillPrice).toFixed(2)}` : ''})</span>
-               <button type="button" class="btn-outline" id="btnUndoCycle">撤销状态</button>`
-            : `<div style="display:flex; gap:8px; flex-wrap:wrap;">
-                 <button type="button" class="btn-primary" id="btnCompleteCycle">标记已完成</button>
-                 ${summary.inTransitUsd > 0 ? `<button type="button" class="btn-outline" id="btnConvertAch">从在途资金记入成交</button>` : ''}
-               </div>`
-          }
-        </div>
-      </section>
+      ${metric('累计净投入', formatMoney(invested,ui.currency))}
+      ${metric('年化回报 · XIRR', hasCost && xirr?.spanDays >= 45 ? formatPct(xirr.ratePct) : '—')}
     </div>
-
-    <!-- 持仓列表（当日涨跌放入详情页，首页不显示） -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">持仓与跨账户资产明细</h2>
-          <span class="card-subtitle">点击任意标的查看买入点位图、当日涨跌与季度体检笔记</span>
-        </div>
-        <span class="card-subtitle">移动加权成本核算</span>
-      </div>
-      <div class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>代码 / 账户与哨兵</th>
-              <th class="align-right">股数</th>
-              <th class="align-right">均价 → 现价</th>
-              <th class="align-right">市值 (${ui.currency})</th>
-              <th class="align-right">总回报</th>
-              <th class="align-right">占比</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${holdingRowsHtml}
-            ${cashRowsHtml}
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- T-bill 双池模块 -->
-    <section class="card">
-      <div class="card-header" style="flex-wrap:wrap;">
-        <div>
-          <h2 class="card-title">短期美债 · 双池防守弹药库</h2>
-          <span class="card-subtitle">A 池 (&lt;$1,000 零钱停放短债 ETF (BIL)) · B 池 ($1,000 整数拍 Direct T-Bills，原生0%税)</span>
-        </div>
-        <div class="num" style="font-size:12px; color:var(--text-2);">
-          A 池 BIL: <strong>${formatMoney(convertDisplay(summary.cashEtfUsd), ui.currency)}</strong> ·
-          B 池 T-Bills: <strong>${formatMoney(convertDisplay(summary.tbillValueUsd), ui.currency)}</strong>
-          <span class="muted">(首手 $1,000 凑单 ${bPoolProgressPct.toFixed(0)}%)</span>
-        </div>
-      </div>
-      <div class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>CUSIP / 标的</th>
-              <th>到期日</th>
-              <th class="align-right">面值</th>
-              <th class="align-right">买入收益率</th>
-              <th class="align-right">剩余天数</th>
-              <th class="align-right">状态与指令</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${tbillRowsHtml}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  `;
+    ${welcome ? `<div class="welcome"><span><strong>从第一笔记录开始</strong><small>本机保存，可导入已有账本</small></span>${nav('import','开始记账','btn-primary')}</div>` : ''}
+    ${active(s).some(h => !h.quoted) ? '<p class="muted">部分持仓缺少报价，市值暂按成本估算。</p>' : ''}
+    ${cny && hasCost ? `<p class="muted">资产回报 ${formatPct(s.assetContribPct)} · 汇率影响 ${formatPct(s.fxContribPct)} 个百分点（按账本汇率估算）</p>` : ''}
+    ${goal > 0 ? `<div class="split">资产目标 ${money(goal)}<strong>${(100 * total / goal).toFixed(1)}%</strong></div>` : ''}
+    <div class="overview-bar-wrap">
+      <div class="stacked-bar">${s.allocations.map((a,i)=>`<i style="width:${Math.max(0,a.actualPct)}%;background:${colors[i]}"></i>`).join('')}</div>
+      <div class="stacked-legend">${s.allocations.map((a,i)=>`<span class="legend-item"><i class="legend-swatch" style="background:${colors[i]}"></i>${a.label} ${a.actualPct.toFixed(1)}%</span>`).join('')}</div>
+    </div>
+    <div class="split footnote-box"><button class="btn-link" id="btnQuickQuote">手动更新价格</button><button class="btn-link" id="btnToggleChart" aria-expanded="${ui.showHomeChart}">${ui.showHomeChart ? '收起走势 ▴' : '查看长期走势 ▾'}</button></div>
+    ${ui.showHomeChart ? `<div class="chart-collapse"><small>市值实线 · 净投入虚线${cny ? ' · 历史点按当前汇率折算' : ''}</small>${renderInvestedVsValueSvg(appState.historySnapshots,ui.currency,ui.fxInfo.rate)}</div>` : ''}
+  </section>`;
+  const allocation = `<section class="card">${heading('配置与目标',nav('settings','调整目标'))}
+    <div class="alloc-list">${s.allocations.map((a,i)=>`<div>
+      <div class="alloc-row-head"><span>${a.label}</span><span class="${total && a.isWarn ? 'warn-text' : ''}">${a.actualPct.toFixed(1)}% <span class="muted">/ 目标 ${Number(a.targetPct)}%</span></span></div>
+      <div class="alloc-track"><div class="alloc-fill" style="width:${Math.max(0,Math.min(100,a.actualPct))}%;background:${colors[i]}"></div><span class="alloc-target-tick" style="left:${Math.min(99,Number(a.targetPct))}%"></span></div>
+    </div>`).join('')}</div>
+    <div class="footnote-box">${s.focus && appState.settings.coreSatWeightPct > 0 ? `${esc(s.focus)} 穿透估计 ${s.lookThroughSatPct.toFixed(1)}% · ` : ''}${nav('sandbox','测算新增资金分配 →')}</div>
+  </section>`;
+  const plan = `<section class="card-accent">${heading('本月定投',nav('settings','设置计划'))}
+    ${cycle.plannedUsd ? `<div class="split"><strong class="metric-mid">${money(cycle.plannedUsd)}</strong><span>${esc(cycle.dueDate)} · ${period}</span></div>` : '<p>尚未设置月度金额</p>'}
+    <div class="signal-banner">${signal ? `<strong><i class="signal-dot" style="background:${signal.dotColor}"></i>${signal.badge}</strong><span>回撤 ${formatPct(signal.drawdownPct)} · 远期 PE ${signal.forwardPe.toFixed(1)}</span><small>${signal.actionRule} · ${sp.cached ? '缓存' : '指数'} ${esc(sp.indexDate || '日期未知')}</small>` : '<span>估值信号待补充数据</span>'}
+      <button class="btn-link" id="btnEditSpEps">更新指标</button></div>
+    <details><summary>五色规则</summary><p>优先看回撤。达到 ${Number(r.deep ?? 20)}% 为紫灯，达到 ${Number(r.dip ?? 10)}% 为蓝灯。其余按远期 PE 判断，高于 ${Number(r.hot ?? 26)} 为红灯，达到 ${Number(r.warm ?? 24)} 为黄灯，否则为绿灯。</p></details>
+    ${cycle.todos.map((t,i)=>`<label class="todo-item"><input type="checkbox" data-todo-idx="${i}" ${t.done?'checked':''}>${esc(t.text)}</label>`).join('')}
+    <div class="actions">${cycle.plannedUsd ? `<button class="btn-outline" id="${cycle.completed?'btnUndoCycle':'btnCompleteCycle'}">${cycle.completed?'撤销完成':'标记已完成'}</button>` : ''}
+    ${s.inTransitUsd > 0 ? '<button class="btn-outline" id="btnConvertAch">在途转成交</button>' : ''}</div>
+  </section>`;
+  const blocks = {
+    plan: `<div class="two-col-grid">${allocation}${plan}</div>`,
+    stocks: `<section class="card">${heading('持仓明细',nav('detail','查看持仓 →'))}${overviewHoldings(s)}</section>`,
+    cash: `<details class="card"><summary>现金与短债　${money(s.defenseUsd)}</summary>
+      <p>可用 ${money(s.totalCashUsd - s.inTransitUsd)} · 在途 ${money(s.inTransitUsd)} · 防守基金 ${money(s.cashEtfUsd)}</p>
+      ${(appState.cashBalances || []).map(c=>`<div class="split line"><span>${esc(c.account)} · ${esc(c.label || c.status)}</span>${money(c.amountUsd)}</div>`).join('')}
+      ${s.tbills.map(b=>`<div class="split line"><span>${esc(b.cusip)} · ${esc(b.maturityDate)} 到期<small>面值 ${money(b.faceValueUsd)} · 年收益率 ${Number(b.yieldPct).toFixed(2)}%</small></span><span class="${b.daysLeft<=30?'warn-text':''}">${b.daysLeft ? '剩余 '+b.daysLeft+' 天' : '请核对兑付'}<small>估值 ${money(b.presentValUsd)}</small></span></div>`).join('')}
+    </details>`,
+    recent: `<section class="card">${heading('最近记录',nav('review','月度复盘 →'))}${timeline().slice(0,3).map(eventRow).join('') || '<span class="muted">记账后自动生成记录</span>'}</section>`
+  };
+  return hero + (ui.sections || Object.keys(blocks)).filter(k=>Object.hasOwn(blocks,k)).map(k=>blocks[k]).join('') + nav('settings','自定义总览');
 }
 
 function bindOverviewEvents(summary) {
@@ -641,14 +428,6 @@ function bindOverviewEvents(summary) {
   if (toggleChartBtn) {
     toggleChartBtn.addEventListener('click', () => {
       ui.showHomeChart = !ui.showHomeChart;
-      renderApp();
-    });
-  }
-
-  const toggleRulesBtn = document.getElementById('btnToggleRules');
-  if (toggleRulesBtn) {
-    toggleRulesBtn.addEventListener('click', () => {
-      ui.showRuleTable = !ui.showRuleTable;
       renderApp();
     });
   }
@@ -662,6 +441,7 @@ function bindOverviewEvents(summary) {
     chk.addEventListener('change', (e) => {
       const idx = Number(e.target.dataset.todoIdx);
       if (appState.monthlyCycle?.todos?.[idx]) {
+        appState.monthlyCycle = cycleForMonth();
         appState.monthlyCycle.todos[idx].done = e.target.checked;
         saveState();
         renderApp();
@@ -677,8 +457,12 @@ function bindOverviewEvents(summary) {
   const undoBtn = document.getElementById('btnUndoCycle');
   if (undoBtn) {
     undoBtn.addEventListener('click', () => {
+      appState.monthlyCycle = cycleForMonth();
       appState.monthlyCycle.completed = false;
+      appState.monthlyCycle.actualFillPrice = null;
+      appState.monthlyCycle.todos.forEach(t=>{t.done=false;});
       appState.monthlyCycle.completedAt = null;
+      if (appState.planLog) delete appState.planLog[monthKey()];
       saveState();
       renderApp();
     });
@@ -694,41 +478,23 @@ function bindOverviewEvents(summary) {
     quickQuoteBtn.addEventListener('click', () => openQuickQuoteModal());
   }
 
-  document.querySelectorAll('[data-open-sym]').forEach(tr => {
-    tr.addEventListener('click', () => {
-      ui.selectedSymbol = tr.dataset.openSym;
-      ui.tab = 'detail';
-      renderApp();
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    });
-  });
 }
 
 /* ==========================================================================
    2. 持仓详情页（单只股票或 ETF）— 严格遵循《设计规范 v1》5.2
    ========================================================================== */
 function renderDetailTab(summary) {
-  const symbols = ['MSFT', 'SPY', 'BIL'];
-  for (const h of summary.holdings) {
-    if (!symbols.includes(h.symbol)) symbols.push(h.symbol);
+  const symbols = summary.holdings.map(h=>h.symbol);
+  const list = `<section class="card">${heading('我的持仓',nav('import','记一笔'))}
+    <small>点击查看成交和手记 · 当日涨跌按最近可用报价显示</small>
+    ${overviewHoldings(summary,true)}</section>`;
+  if (!symbols.includes(ui.selectedSymbol)) {
+    const sold = summary.holdings.filter(h=>h.quantity <= 1e-8);
+    return list + (sold.length ? `<section class="card">${heading('已清仓')}${sold.map(h=>`<button class="btn-outline" data-open-sym="${esc(h.symbol)}">${esc(h.symbol)}</button>`).join(' ')}</section>` : '');
   }
-  if (!symbols.includes(ui.selectedSymbol)) ui.selectedSymbol = symbols[0];
-
-  const holding = summary.holdings.find(h => h.symbol === ui.selectedSymbol) || {
-    symbol: ui.selectedSymbol,
-    name: appState.market?.quotes?.[ui.selectedSymbol]?.name || ui.selectedSymbol,
-    account: 'Demo Broker',
-    quantity: 0,
-    avgCostUsd: 0,
-    currentPrice: appState.market?.quotes?.[ui.selectedSymbol]?.price || 100,
-    dayChangePct: appState.market?.quotes?.[ui.selectedSymbol]?.dayChangePct ?? 0,
-    marketValueUsd: 0,
-    unrealizedUsd: 0,
-    returnPct: null,
-    buys: []
-  };
-
-  const dayPct = holding.dayChangePct;
+  const holding = summary.holdings.find(h=>h.symbol === ui.selectedSymbol);
+  holding.quoteDate = appState.market.quotes[holding.symbol]?.quoteDate;
+  const dayPct = holding.quoted ? holding.dayChangePct : null;
   const dayCls = dayPct > 0 ? 'gain' : (dayPct < 0 ? 'loss' : 'muted');
   const retCls = (holding.returnPct ?? 0) >= 0 ? 'gain' : 'loss';
 
@@ -778,49 +544,29 @@ function renderDetailTab(summary) {
     : `<tr><td colspan="4" class="muted" style="text-align:center; padding:14px;">暂无该标的股息分红记录</td></tr>`;
 
   const hc = appState.satelliteHealthCheck || {};
-  const satHealthCard = holding.symbol === 'MSFT' ? `
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">卫星个股季度基本面复核清单</h2>
-          <span class="card-subtitle">最近核验财报：${escapeHtml(hc.lastCheckedQuarter || 'FY26 Q1 (示例)')} · 任一红线失守则清仓换入 SPY</span>
-        </div>
-        <span class="tag-pill ${hc.noFraudRestatement && hc.dcGrowthAndMarginHealthy ? 'tag-accent' : 'tag-warn'}">
-          ${hc.noFraudRestatement && hc.dcGrowthAndMarginHealthy ? '基本面健康 · 维持 5 股锁仓' : '触发警报 · 请复核清仓线'}
-        </span>
-      </div>
-      <div class="todo-list" style="margin:6px 0 10px;">
-        <label class="todo-item">
-          <input type="checkbox" id="chkSatFraud" ${hc.noFraudRestatement ? 'checked' : ''} />
-          <span>红线 1 核验通过：历史财务报表<strong>零造假实质性重述</strong>（2026-12-09 正式 10-Q 已确认 74 行财务数据零修改）</span>
-        </label>
-        <label class="todo-item">
-          <input type="checkbox" id="chkSatDc" ${hc.dcGrowthAndMarginHealthy ? 'checked' : ''} />
-          <span>红线 2 核验通过：数据中心营收<strong>未连续两季同比转负</strong>且整体毛利率 <strong>≥ 60%</strong>（最新毛利率 74.9%，Q4 指引 71%–72%）</span>
-        </label>
-      </div>
-      <div class="footnote-box" style="margin-top:8px;">
-        近期观察节点：${escapeHtml(hc.nextWatchEvent || '关注每季度 10-Q / 10-K 披露')}
-      </div>
-    </section>
-  ` : '';
+  const satHealthCard = holding.symbol === summary.focus ? `<details class="card"><summary>季度复核 · ${esc(hc.lastCheckedQuarter || '待复核')}</summary>
+    <label class="todo-item"><input type="checkbox" id="chkSatFraud" ${hc.noFraudRestatement?'checked':''}>已核对财报与重大重述</label>
+    <label class="todo-item"><input type="checkbox" id="chkSatDc" ${hc.dcGrowthAndMarginHealthy?'checked':''}>已复核增长与利润率</label>
+    <small>${esc(hc.nextWatchEvent)}</small>
+  </details>` : '';
 
   return `
     <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
       <div class="seg-control">
         ${symbols.map(sym => `
-          <button type="button" class="seg-btn ${sym === holding.symbol ? 'active' : ''}" data-pick-sym="${sym}">${sym}</button>
+          <button type="button" class="seg-btn ${sym === holding.symbol ? 'active' : ''}" data-pick-sym="${esc(sym)}">${esc(sym)}</button>
         `).join('')}
       </div>
-      <button type="button" class="btn-outline" id="btnBackOverview">← 返回总览</button>
+      <button type="button" class="btn-outline" id="btnBackOverview">← 全部持仓</button>
     </div>
 
     <section class="card">
       <div class="hero-grid">
         <div class="hero-primary">
           <div class="metric-label">${escapeHtml(holding.symbol)} · ${escapeHtml(holding.name)}</div>
-          <div class="metric-hero num">${formatMoney(convertDisplay(holding.currentPrice), ui.currency)}</div>
+          <div class="metric-hero num">${holding.quoted ? money(holding.currentPrice) : '暂无报价'}</div>
           <div class="metric-sub num ${dayCls}">当日涨跌 ${dayPct !== null ? formatPct(dayPct, 2) : '—'}（仅详情页展示）</div>
+          <small>${esc(appState.market.quotes[holding.symbol]?.origin || (holding.quoted ? "本机报价" : "待补报价"))} ${esc(holding.quoteDate || "")} · ${esc(holding.account)}</small>
           ${extHoursHtml}
         </div>
         <div>
@@ -831,16 +577,16 @@ function renderDetailTab(summary) {
         <div>
           <div class="metric-label">未实现盈亏 & 总回报</div>
           <div class="metric-mid num ${holding.quantity > 0 ? retCls : 'muted'}">
-            ${holding.quantity > 0 ? formatMoney(convertDisplay(holding.unrealizedUsd), ui.currency, true) : '—'}
+            ${holding.quoted && holding.quantity > 0 ? formatMoney(convertDisplay(holding.unrealizedUsd), ui.currency, true) : '—'}
           </div>
           <div class="metric-sub num ${holding.quantity > 0 ? retCls : 'muted'}">
-            ${holding.returnPct !== null ? formatPct(holding.returnPct, 1) : '待建仓'}
+            ${holding.quoted && holding.returnPct !== null ? formatPct(holding.returnPct, 1) : '—'}
           </div>
         </div>
       </div>
 
       <div class="chart-collapse">
-        <div class="card-subtitle" style="margin-bottom:6px;">价格轨迹与买入点位（圆点面积代表单笔买入金额，虚线为成本均价与补仓哨兵）</div>
+        <div class="card-subtitle" style="margin-bottom:6px;">买入点位与最近报价 · 美元，按成交顺序排列</div>
         ${renderHoldingPriceSvg(holding)}
       </div>
     </section>
@@ -909,7 +655,7 @@ function bindDetailEvents() {
   const backBtn = document.getElementById('btnBackOverview');
   if (backBtn) {
     backBtn.addEventListener('click', () => {
-      ui.tab = 'overview';
+      ui.selectedSymbol = '';
       renderApp();
     });
   }
@@ -919,9 +665,9 @@ function bindDetailEvents() {
     noteInput.addEventListener('input', () => {
       if (!appState.notes) appState.notes = {};
       appState.notes[ui.selectedSymbol] = noteInput.value;
-      saveState();
+      const stored = saveState();
       const hint = document.getElementById('noteSaveHint');
-      if (hint) hint.textContent = '已保存 ✓';
+      if (hint) hint.textContent = stored ? '已保存 ✓' : '未保存，请导出';
     });
   }
 
@@ -944,14 +690,14 @@ function bindDetailEvents() {
    3. 收入页（股息与利息）— 严格遵循《设计规范 v1》5.3
    ========================================================================== */
 function renderIncomeTab() {
-  const divs = [...(appState.dividends || [])].sort((a, b) => b.date.localeCompare(a.date));
+  const divs = (appState.dividends || []).map(d=>d.sourceType === 'tbill' ? d : {...d,sourceType:appState.settings.categories?.[d.symbol] || appState.market.quotes[d.symbol]?.category || d.sourceType}).sort((a, b) => b.date.localeCompare(a.date));
   const totalGrossUsd = divs.reduce((s, d) => s + (Number(d.grossUsd) || 0), 0);
   const totalTaxUsd = divs.reduce((s, d) => s + (Number(d.withholdingUsd) || 0), 0);
   const totalNetUsd = divs.reduce((s, d) => s + (Number(d.netUsd) || 0), 0);
 
   const rowsHtml = divs.length > 0
     ? divs.map(d => {
-        const typeTag = d.sourceType === 'tbill' ? 'T-bill 利息' : (d.symbol === 'SPY' ? '核心 ETF 股息' : '个股/ETF股息');
+        const typeTag = d.sourceType === 'tbill' ? 'T-bill 利息' : (d.sourceType === 'core' ? '核心 ETF 股息' : '个股/ETF股息');
         return `
           <tr>
             <td class="num">${escapeHtml(d.date)}</td>
@@ -962,15 +708,16 @@ function renderIncomeTab() {
           </tr>
         `;
       }).join('')
-    : `<tr><td colspan="5" class="muted" style="text-align:center; padding:16px;">建仓首月尚无派息记录（SPY 按季派息、Direct T-Bills 到期兑付折价利息）</td></tr>`;
+    : `<tr><td colspan="5" class="muted" style="text-align:center; padding:16px;">暂无收入记录</td></tr>`;
 
   return `
+    ${lastEntry ? '<button class="btn-link" data-undo>撤销刚才的记录</button>' : ''}
     <section class="card">
       <div class="hero-grid">
         <div class="hero-primary">
           <div class="metric-label">累计税后实收股息与利息 (${ui.currency})</div>
           <div class="metric-hero num gain">${formatMoney(convertDisplay(totalNetUsd), ui.currency)}</div>
-          <div class="metric-sub">所有回报统计一律按税后实收净额计入</div>
+          <div class="metric-sub">按流水中的税后实收净额汇总</div>
         </div>
         <div>
           <div class="metric-label">累计税前总额</div>
@@ -984,11 +731,11 @@ function renderIncomeTab() {
 
       <div class="chart-collapse">
         <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
-          <span class="card-subtitle">按月税后被动收入构成（同色系三档深浅）</span>
+          <span class="card-subtitle">月度收入 · 仅展示正向实收</span>
           <div class="stacked-legend num" style="margin-top:0;">
             <span class="legend-item"><i class="legend-swatch" style="background:var(--accent)"></i>核心 ETF 股息</span>
             <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-mid)"></i>个股/短债 ETF 股息</span>
-            <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-soft)"></i>T-bill 免税利息</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-soft)"></i>短债利息</span>
           </div>
         </div>
         ${renderMonthlyIncomeBarsSvg(divs, ui.currency, ui.fxInfo.rate)}
@@ -1018,7 +765,7 @@ function renderIncomeTab() {
         </table>
       </div>
       <div class="footnote-box">
-        税务备忘：非美国税务居民默认法定预扣 30%，非美税务居民按所在地区税收协定以券商实际预扣税率核算 <span class="num">10%</span>（BIL 嘉信不自动退 QII 税）；而在嘉信拍卖直购的 <span class="num">Direct T-Bills</span> 享原生 <span class="num">0%</span> 预扣税与免美国遗产税。本页一律按 CSV 实际出现的税单数字核算。
+        按账本记录的实际预扣金额汇总。
       </div>
     </section>
   `;
@@ -1034,7 +781,122 @@ function bindIncomeEvents() {
 /* ==========================================================================
    4. 导入与账本管理页 — 严格遵循《设计规范 v1》5.4 & 6 + 对话双擎同步
    ========================================================================== */
-function renderImportTab() {
+// 撤销只保留在本次页面中，后续写入后失效。
+let lastEntry = null;
+function rememberEntry() {
+  lastEntry = {
+    transactions: appState.transactions.length,
+    capitalFlows: appState.capitalFlows.length,
+    tbills: appState.tbills.length,
+    dividends: appState.dividends.length,
+    cashBalances: structuredClone(appState.cashBalances),
+    historySnapshots: structuredClone(appState.historySnapshots)
+  };
+}
+
+function undoEntry() {
+  if (!lastEntry || !confirm('撤销刚才的手动记录，并恢复对应的现金余额？')) return;
+  for (const key of ['transactions','capitalFlows','tbills','dividends']) appState[key].length = lastEntry[key];
+  appState.cashBalances = lastEntry.cashBalances;
+  appState.historySnapshots = lastEntry.historySnapshots;
+  lastEntry = null;
+  saveState();
+  navigate('overview');
+}
+
+function health(summary) {
+  const warnings = [];
+  const unpriced = active(summary).filter(h=>!h.quoted).length;
+  const expiring = summary.tbills.filter(b=>b.daysLeft <= 30).length;
+  if (unpriced) warnings.push(`${unpriced} 项持仓暂按成本估算`);
+  if (expiring) warnings.push(`${expiring} 笔短债到期或将在 30 天内到期，请核对兑付`);
+  if (summary.totalValueUsd > 0 && !appState.capitalFlows.length) warnings.push('缺少出入金流水，无法核算累计回报');
+  if (summary.totalCashUsd < 0) warnings.push('现金余额为负，请核对资金流水');
+  if (appState.transactions.length && !appState.cashBalances.length) warnings.push('尚无现金余额，建议核对持仓快照');
+  const seen = new Set();
+  const repeated = appState.transactions.filter(t=>{
+    const key=[t.date,t.action,t.symbol,t.quantity,t.amount,t.account].join('|');
+    if (seen.has(key)) return true;
+    seen.add(key);
+    return false;
+  });
+  if (repeated.length) warnings.push(`${repeated.length} 笔成交与其他记录相同，请核对是否为分笔成交`);
+  return warnings.length ? `<details class="card"><summary>账本检查 · ${warnings.length} 项待核对</summary>${warnings.map(w=>`<p>${w}</p>`).join('')}</details>` : '';
+}
+
+function agenda(key) {
+  const cycle = cycleForMonth();
+  const rows = [
+    ...appState.tbills.map(b=>({date:b.maturityDate,title:'短债到期 · '+b.cusip,amount:b.faceValueUsd})),
+    ...appState.dividends.map(d=>({date:d.date,title:d.symbol+' 实收',amount:d.netUsd}))
+  ];
+  if (cycle.plannedUsd) rows.push({date:cycle.dueDate,title:cycle.completed?'本月定投 · 已完成':'计划定投',amount:cycle.plannedUsd});
+  const list = rows.filter(r=>String(r.date).startsWith(key)).sort((a,b)=>a.date.localeCompare(b.date));
+  return list.length ? `<details class="card"><summary>投资日历 · ${list.length} 项</summary>${list.map(eventRow).join('')}</details>` : '';
+}
+function entryForm() {
+  return `<section class="card">
+    ${heading('记一笔',nav('income','股息与利息 →'))}
+    <form id="manualEntryForm">
+      <div class="form-grid">
+        <label><span class="field-label">类型</span><select class="select-field" id="meKind">
+          <option value="buy">买入</option><option value="sell">卖出</option><option value="deposit">入金</option><option value="withdrawal">出金</option><option value="tbill">短债认购</option>
+        </select></label>
+        ${field('meDate','日期',getTodayStr(),'date','required')}
+        <label><span class="field-label">理由（可选）</span>${tags()}</label>
+      </div>
+      <div class="form-grid" id="meTradeFields">${field('meSymbol','代码','','text')}${field('meQty','股数')}${field('mePrice','成交价 (USD)')}</div>
+      <div class="form-grid hidden" id="bondFields">${field('bondCode','短债编号','','text')}${field('face','面值 (USD)')}${field('maturity','到期日','','date')}</div>
+      <div class="form-grid">${field('meAmount','金额 (USD)，交易可按股数推算')}${field('meFx','交易日汇率，默认当前汇率',ui.fxInfo.rate.toFixed(4))}</div>
+      <div class="actions"><button class="btn-primary" id="btnSubmitManual" type="submit">保存记录</button><small id="manualHint">买入从可用现金扣除，余额不足时先提示</small></div>
+    </form>
+  </section>`;
+}
+
+function manualEntry(e) {
+  e.preventDefault();
+  const kind=value('meKind'), date=value('meDate'), tag=value('reason');
+  const sym=value('meSymbol').toUpperCase(), qty=num('meQty'), price=num('mePrice');
+  const fx=num('meFx'), trade=['buy','sell'].includes(kind);
+  const amount=num('meAmount') || (trade ? qty*price : 0);
+  const credit=kind==='deposit' || kind==='sell';
+  const settled=appState.cashBalances.filter(c=>c.status==='settled' && c.amountUsd>0 && ['Schwab','Demo Broker'].includes(c.account));
+  const cash=settled.reduce((n,c)=>n+Number(c.amountUsd),0);
+  const id='manual-'+Date.now();
+  const common={id,date,tag,account:'Schwab',fxCnyAtTx:fx};
+  if (!date || date>getTodayStr() || !(fx>0 && amount>0 && Number.isFinite(amount))) return alert('请核对日期、金额和汇率');
+  if (trade && (!validSymbol(sym) || price<=0 || qty<0 || (qty && Math.abs(amount-price*qty)>0.01))) return alert('请填写代码、成交价，并核对股数和金额');
+  if (kind==='sell') {
+    const owned=computePortfolioSummary({...appState,transactions:appState.transactions.filter(t=>t.date<=date)},fx,date).holdings.find(h=>h.symbol===sym);
+    if (!owned || owned.quantity+1e-8 < (qty || amount/price)) return alert('卖出数量超过持仓');
+  }
+  if (kind==='tbill' && (!validSymbol(value('bondCode').toUpperCase()) || num('face')<amount || value('maturity')<=date)) return alert('请核对编号、面值和到期日');
+  if (!credit && cash+0.005<amount && !confirm('本机可用现金不足。仍记录这笔历史交易并扣完可用余额？请随后核对现金快照。')) return;
+  rememberEntry();
+  if (trade) {
+    appState.transactions.push({...common,action:credit?'Sell':'Buy',symbol:sym,description:sym,
+      quantity:qty || amount/price,price,fees:0,amount:credit?amount:-amount});
+  } else if (kind==='tbill') {
+    const face=num('face'), maturity=value('maturity');
+    const days=(Date.parse(maturity)-Date.parse(date))/86400000;
+    appState.tbills.push({id,cusip:value('bondCode').toUpperCase(),purchaseDate:date,maturityDate:maturity,
+      faceValueUsd:face,costUsd:amount,yieldPct:(face/amount-1)*36500/days});
+  } else appState.capitalFlows.push({...common,type:kind,amountUsd:amount});
+  if (credit) appState.cashBalances.push({id:'cash-'+id,account:'Schwab',status:'settled',amountUsd:amount,label:trade?'卖出所得':'手动入金'});
+  else deductCashFromBalances(amount,settled);
+  ui.csvPreview=null;
+  recordHistoryPoint();
+  saveState();
+  navigate('overview');
+  if (trade && ui.liveHoldingsQuotes) runLiveSync(false);
+}
+
+function backupPrompt(next) {
+  const stats = b=>`成交 ${b.transactions.length} 笔，资金流水 ${b.capitalFlows.length} 笔，收入 ${b.dividends.length} 笔，手记 ${(b.journal||[]).length + Object.keys(b.notes).length} 条，最近导入 ${b.lastCsvImportDate || '无'}`;
+  return window.confirm(`即将替换本机账本。请先保留需要的备份。\n本机　${stats(appState)}\n备份　${stats(next)}\n确认替换？`);
+}
+
+function renderImportTab(summary) {
   const pv = ui.csvPreview;
   let previewHtml = '';
 
@@ -1068,7 +930,7 @@ function renderImportTab() {
             <h3 class="card-title">Positions CSV 解析预览（尚未写入）</h3>
           </div>
           <div class="num" style="font-size:12.5px; margin-bottom:10px;">
-            将同步更新 <strong>${pv.updatedPositions.length}</strong> 个持仓的最新收盘价${pv.schwabCashUsd !== null ? `，并校准示例券商账户已结算现金为 $${pv.schwabCashUsd.toFixed(2)}` : ''}。
+            仅更新价格与现金，不会新增交易或改变股数。识别 <strong>${pv.updatedPositions.length}</strong> 个持仓报价${pv.schwabCashUsd !== null ? `，并校准该券商已结算现金为 $${pv.schwabCashUsd.toFixed(2)}` : ''}。
           </div>
           <div style="display:flex; gap:8px;">
             <button type="button" class="btn-primary" id="btnCommitCsv">确认更新行情与现金</button>
@@ -1079,12 +941,13 @@ function renderImportTab() {
     }
   }
 
-  const targets = appState.settings?.targets || { core: 80, satellite: 10, cash: 10 };
   const ledgerSymbols = collectLedgerSymbols(appState);
   const gistCfg = loadGistSyncConfig();
   const gistStatusCls = ui.gistSync.tone === 'gain' ? 'gain' : (ui.gistSync.tone === 'loss' ? 'loss' : 'muted');
 
   return `
+    ${entryForm()}
+    ${health(summary)}
     <section class="card">
       <div class="card-header" style="flex-wrap:wrap;">
         <div>
@@ -1103,84 +966,14 @@ function renderImportTab() {
         <div class="muted" style="font-size:12px;">自动跳过文件头尾说明行与 Account Total 汇总行 · 先预览核对无误后再写入</div>
       </div>
 
-      ${previewHtml}
+      ${pv?.demo ? '<p class="warn-text">虚构示例 · 仅预览，不写入账本</p>' : ''}
+      ${pv?.demo ? previewHtml.replace(/<button[^>]*id="btnCommitCsv"[^>]*>.*?<\/button>/g,'') : previewHtml}
     </section>
 
-    <div class="two-col-grid">
-      <!-- 手动快捷记账 -->
+    <div>
       <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">手动补录交易或入金</h2>
-          <span class="card-subtitle">未导 CSV 时可随手记录</span>
-        </div>
-        <form id="manualEntryForm" class="page-stack" style="margin-top:0; gap:10px;">
-          <div class="form-grid">
-            <div>
-              <label class="field-label">记录类型</label>
-              <select class="select-field" id="meKind">
-                <option value="buy">买入股票/ETF (Buy)</option>
-                <option value="deposit">新资金入金 (计入累计投入)</option>
-                <option value="tbill">认购一手 Direct T-Bill ($1,000)</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label">日期</label>
-              <input type="date" class="input-field num" id="meDate" value="${getTodayStr()}" required />
-            </div>
-          </div>
-          <div class="form-grid" id="meTradeFields">
-            <div>
-              <label class="field-label">代码 (Symbol)</label>
-              <input type="text" class="input-field num" id="meSymbol" value="SPY" />
-            </div>
-            <div>
-              <label class="field-label">股数 / 面值</label>
-              <input type="number" step="0.0001" class="input-field num" id="meQty" placeholder="如 10.0000" />
-            </div>
-            <div>
-              <label class="field-label">成交单价 / 收益率%</label>
-              <input type="number" step="0.0001" class="input-field num" id="mePrice" value="600.00" />
-            </div>
-          </div>
-          <div class="form-grid">
-            <div>
-              <label class="field-label">总金额 (USD)</label>
-              <input type="number" step="0.01" class="input-field num" id="meAmount" placeholder="如 450.00" />
-            </div>
-            <div>
-              <label class="field-label">交易当日汇率 (USD/CNY)</label>
-              <input type="number" step="0.0001" class="input-field num" id="meFx" value="${ui.fxInfo.rate.toFixed(4)}" />
-            </div>
-          </div>
-          <div>
-            <button type="button" class="btn-outline" id="btnSubmitManual">写入本地账本</button>
-          </div>
-        </form>
-      </section>
-
-      <!-- 目标比例设置 & 对话双擎同步 -->
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">配置目标与对话联动同步</h2>
-          <span class="card-subtitle">双擎备份</span>
-        </div>
-        <div class="form-grid" style="margin-bottom:12px;">
-          <div>
-            <label class="field-label">核心 SPY 目标 %</label>
-            <input type="number" class="input-field num" id="setTargetCore" value="${targets.core}" />
-          </div>
-          <div>
-            <label class="field-label">卫星 MSFT 目标 %</label>
-            <input type="number" class="input-field num" id="setTargetSat" value="${targets.satellite}" />
-          </div>
-          <div>
-            <label class="field-label">防守短债目标 %</label>
-            <input type="number" class="input-field num" id="setTargetCash" value="${targets.cash}" />
-          </div>
-        </div>
-        <button type="button" class="btn-outline" id="btnSaveTargets">保存目标比例</button>
-
-        <div class="footnote-box" style="margin-top:16px;">
+        ${heading('本机账本与行情',nav('settings','偏好与计划'))}
+        <div>
           <label class="toggle-row" for="chkLiveHoldingsQuotes">
             <input type="checkbox" id="chkLiveHoldingsQuotes" ${ui.liveHoldingsQuotes ? 'checked' : ''} />
             <div>
@@ -1275,67 +1068,45 @@ function bindImportEvents() {
     });
   }
 
-  const btnDemoTx = document.getElementById('btnDemoTxCsv');
-  if (btnDemoTx) {
-    btnDemoTx.addEventListener('click', () => {
-      const sample = `"Transactions  for account Demo ...000 as of 01/16/2026 09:00:00"\n"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n"01/15/2026","Buy","SPY","SPDR PORTFOLIO S&P 500 ETF","2.0000","$600.00","$0.00","-$1,200.00"\n"12/28/2026","Qualified Dividend","SPY","SPDR PORTFOLIO S&P 500 ETF","","","","$3.40"\n"12/28/2026","NRA Tax Adj","SPY","SPDR PORTFOLIO S&P 500 ETF","","","","($0.34)"\n"Total Transactions","","","","","","","$0.00"`;
-      handleCsvText(sample);
-    });
-  }
-
-  const btnDemoPos = document.getElementById('btnDemoPosCsv');
-  if (btnDemoPos) {
-    btnDemoPos.addEventListener('click', () => {
-      const sample = `"Positions for account Demo ...000 as of 01/16/2026 04:00 PM ET"\n"Symbol","Description","Quantity","Price","Market Value","Cost Basis","Gain $","Gain %","% of Account","Security Type"\n"SPY","SPDR PORTFOLIO S&P 500 ETF","2.0000","$83.50","$933.71","$1,200.00","$7.71","0.83%","100.00%","ETFs & Closed End Funds"\n"Cash & Cash Investments","--","--","--","$0.00","--","--","--","0.00%","Cash and Money Market"\n"Account Total","--","--","--","$933.71","$1,200.00","$7.71","0.83%","100.00%","--"`;
-      handleCsvText(sample);
-    });
+  for (const [id,type] of [['btnDemoTxCsv','transactions'],['btnDemoPosCsv','positions']]) {
+    get(id).onclick = async () => {
+      try {
+        const res = await fetch('./schwab_'+type+'_sample.csv');
+        if (!res.ok) throw new Error();
+        ui.csvPreview = {...parseSchwabCsvPreview(await res.text(),baseServerState,1),demo:true};
+        ui.csvError = null;
+      } catch (_) {
+        ui.csvError = '无法载入示例';
+      }
+      renderApp();
+    };
   }
 
   const commitBtn = document.getElementById('btnCommitCsv');
   if (commitBtn) {
     commitBtn.addEventListener('click', () => {
       const pv = ui.csvPreview;
-      if (!pv) return;
+      if (!pv || pv.demo) return;
+      lastEntry = null;
       if (pv.csvType === 'transactions') {
         appState.transactions.push(...pv.newTrades);
         appState.capitalFlows.push(...pv.newDeposits);
         appState.dividends.push(...pv.newDividends);
         appState.tbills.push(...pv.newTbills);
-        // 若导入了嘉信 SPY 买入且金额消耗了在途现金，自动扣减券商在途现金
-        const coreBoughtUsd = pv.newTrades
-          .filter(t => t.symbol === 'SPY' && t.action.toLowerCase().includes('buy'))
-          .reduce((s, t) => s + Math.abs(t.amount || t.quantity * t.price), 0);
-        if (coreBoughtUsd > 0 && appState.cashBalances) {
-          for (const cb of appState.cashBalances) {
-            if (cb.status === 'in_transit' && cb.amountUsd > 0) {
-              cb.amountUsd = Math.max(0, Number((cb.amountUsd - coreBoughtUsd).toFixed(2)));
-            }
-          }
+        const buys = pv.newTrades.filter(t=>/buy/i.test(t.action)).reduce((n,t)=>n+Math.abs(t.amount || t.quantity*t.price),0);
+        const pending = appState.cashBalances.filter(c=>c.status==='in_transit' && c.amountUsd>0 && c.account==='Schwab');
+        if (buys && pending.length && confirm('是否从该券商在途现金中扣减本次买入总额？取消则保留原余额。')) {
+          deductCashFromBalances(buys,pending);
         }
       } else if (pv.csvType === 'positions') {
         for (const p of pv.updatedPositions) {
-          if (!appState.market.quotes[p.symbol]) {
-            appState.market.quotes[p.symbol] = {
-              name: p.description,
-              category: p.symbol === 'SPY' ? 'core' : (p.symbol === 'BIL' ? 'cash' : 'satellite'),
-              price: p.price,
-              dayChangePct: 0
-            };
-          } else if (p.price > 0) {
-            appState.market.quotes[p.symbol].price = p.price;
-          }
+          setPrice(p.symbol, p.price, 'CSV 导入');
         }
         if (pv.schwabCashUsd !== null) {
-          appState.cashBalances = (appState.cashBalances || []).filter(c => !c.account.includes('Demo'));
-          if (pv.schwabCashUsd > 0) {
-            appState.cashBalances.unshift({
-              id: 'cash-schwab-settled',
-              account: 'Demo Broker',
-              status: 'settled',
-              label: '示例已结算现金',
-              amountUsd: pv.schwabCashUsd
-            });
-          }
+          appState.cashBalances = appState.cashBalances.filter(c => !(c.status==='settled' && ['Schwab','Demo Broker'].includes(c.account)));
+          if (pv.schwabCashUsd !== 0) appState.cashBalances.unshift({
+            id:'cash-schwab-settled',account:'Schwab',status:'settled',label:'已结算现金',amountUsd:pv.schwabCashUsd
+          });
         }
       }
       appState.lastCsvImportDate = getTodayStr();
@@ -1356,89 +1127,13 @@ function bindImportEvents() {
     });
   }
 
-  const btnSubmitManual = document.getElementById('btnSubmitManual');
-  if (btnSubmitManual) {
-    btnSubmitManual.addEventListener('click', () => {
-      const kind = document.getElementById('meKind').value;
-      const date = document.getElementById('meDate').value || getTodayStr();
-      const sym = (document.getElementById('meSymbol').value || 'SPY').trim().toUpperCase();
-      const qty = Number(document.getElementById('meQty').value) || 0;
-      const price = Number(document.getElementById('mePrice').value) || 0;
-      const amtInput = Number(document.getElementById('meAmount').value) || (qty * price);
-      const fx = Number(document.getElementById('meFx').value) || ui.fxInfo.rate;
-
-      if (kind === 'deposit' && amtInput > 0) {
-        appState.capitalFlows.push({
-          id: `manual-flow-${Date.now()}`,
-          date,
-          account: 'Demo Broker',
-          type: 'deposit',
-          amountUsd: amtInput,
-          fxCnyAtTx: fx,
-          note: '手动记录新入金'
-        });
-        appState.cashBalances.push({
-          id: `manual-cash-${Date.now()}`,
-          account: 'Demo Broker',
-          status: 'settled',
-          label: '新增可用现金',
-          amountUsd: amtInput
-        });
-      } else if (kind === 'buy' && (qty > 0 || amtInput > 0)) {
-        const finalPrice = price || (appState.market?.quotes?.[sym]?.price) || 600;
-        const finalQty = qty > 0 ? qty : (amtInput / finalPrice);
-        const cost = finalQty * finalPrice;
-        appState.transactions.push({
-          id: `manual-tx-${Date.now()}`,
-          date,
-          account: 'Demo Broker',
-          action: 'Buy',
-          symbol: sym,
-          description: sym,
-          quantity: Number(finalQty.toFixed(4)),
-          price: finalPrice,
-          fees: 0,
-          amount: -cost,
-          fxCnyAtTx: fx
-        });
-        deductCashFromBalances(cost);
-      } else if (kind === 'tbill') {
-        const face = qty >= 1000 ? Math.round(qty / 1000) * 1000 : 1000;
-        const yld = price > 0 && price < 15 ? price : 4.15;
-        const matDate = new Date(new Date(date).getTime() + 91 * 86400000).toISOString().slice(0, 10);
-        appState.tbills.push({
-          id: `manual-tb-${Date.now()}`,
-          cusip: '912797TB0',
-          purchaseDate: date,
-          maturityDate: matDate,
-          faceValueUsd: face,
-          costUsd: face * (1 - (yld / 100) * (91 / 365)),
-          yieldPct: yld
-        });
-        deductCashFromBalances(face * 0.99);
-      }
-
-      appState.lastCsvImportDate = getTodayStr();
-      recordHistoryPoint();
-      saveState();
-      ui.tab = 'overview';
-      renderApp();
-      if (ui.liveHoldingsQuotes && kind === 'buy') runLiveSync(false);
-    });
-  }
-
-  const btnSaveTargets = document.getElementById('btnSaveTargets');
-  if (btnSaveTargets) {
-    btnSaveTargets.addEventListener('click', () => {
-      const c = Number(document.getElementById('setTargetCore').value) || 80;
-      const s = Number(document.getElementById('setTargetSat').value) || 10;
-      const d = Number(document.getElementById('setTargetCash').value) || 10;
-      appState.settings.targets = { core: c, satellite: s, cash: d };
-      saveState();
-      ui.tab = 'overview';
-      renderApp();
-    });
-  }
+  get('manualEntryForm').onsubmit = manualEntry;
+  get('meKind').onchange = () => {
+    const kind=value('meKind');
+    get('meTradeFields').classList.toggle('hidden',!['buy','sell'].includes(kind));
+    get('bondFields').classList.toggle('hidden',kind!=='tbill');
+    get('manualHint').textContent = ['deposit','withdrawal'].includes(kind) ? '计入净投入与现金余额' : '交易不计入净投入';
+  };
 
   const chkLiveQuotes = document.getElementById('chkLiveHoldingsQuotes');
   if (chkLiveQuotes) {
@@ -1481,6 +1176,7 @@ function bindImportEvents() {
     ui.gistSync = { busy: true, status: '正在本地加密并上传至 Secret Gist…', tone: 'muted' };
     renderApp();
     try {
+      if (blocked || localStorage.getItem(STORAGE_STATE_KEY) !== storedVersion) throw new Error('本机账本读取异常或版本已变化，已暂停上传。');
       const res = await pushLedgerToGist(appState, cfg);
       const saved = { ...cfg, gistId: res.gistId, lastSyncedAt: res.updatedAt };
       saveGistSyncConfig(saved);
@@ -1505,16 +1201,17 @@ function bindImportEvents() {
     try {
       const res = await pullLedgerFromGist(cfg);
       const next = prepareBackup(res.plainJson);
-      if ((appState.transactions.length || appState.cashBalances.length || appState.capitalFlows.length
-          || appState.tbills.length || appState.dividends.length || Object.keys(appState.notes).length)
-          && !window.confirm('云端账本解密成功！导入会替换当前浏览器里的本地账本，确定继续？')) {
+      if (!backupPrompt(next)) {
         ui.gistSync = { busy: false, status: '已取消覆盖本地账本。', tone: 'muted' };
         renderApp();
         return;
       }
-      localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(next));
+      storeLedger(next);
+      lastEntry = null;
       appState = next;
-      ui.selectedSymbol = collectLedgerSymbols(next)[0] || 'MSFT';
+      blocked = false;
+      notice();
+      ui.selectedSymbol = '';
       ui.csvError = null;
       ui.csvPreview = null;
       saveGistSyncConfig({ ...cfg, lastSyncedAt: res.updatedAt });
@@ -1536,14 +1233,15 @@ function bindImportEvents() {
     let imported = false;
     try {
       const next = prepareBackup(await file.text());
-      if ((appState.transactions.length || appState.cashBalances.length || appState.capitalFlows.length
-          || appState.tbills.length || appState.dividends.length || Object.keys(appState.notes).length)
-          && !window.confirm('这会替换当前浏览器中的账本。需要保留现有账本，请取消并先导出。确定导入？')) {
+      if (!backupPrompt(next)) {
         return;
       }
-      localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(next));
+      storeLedger(next);
+      lastEntry = null;
       appState = next;
-      ui.selectedSymbol = collectLedgerSymbols(next)[0] || 'MSFT';
+      blocked = false;
+      notice();
+      ui.selectedSymbol = '';
       ui.csvError = null;
       ui.csvPreview = null;
       ui.backupStatus = '个人账本已导入并保存在当前浏览器。';
@@ -1572,7 +1270,12 @@ function bindImportEvents() {
   if (btnReset) {
     btnReset.addEventListener('click', () => {
       if (!window.confirm('清空会移除当前浏览器里的账本。请先保留备份。确定清空？')) return;
-      appState = JSON.parse(JSON.stringify(baseServerState));
+      if (blocked) return;
+      lastEntry = null;
+      ui.csvPreview = null;
+      ui.csvError = null;
+      localStorage.removeItem('longview_live_quotes_v1');
+      appState = structuredClone(baseServerState);
       saveState();
       ui.tab = 'overview';
       renderApp();
@@ -1580,15 +1283,15 @@ function bindImportEvents() {
   }
 }
 
-function deductCashFromBalances(amountUsd) {
+function deductCashFromBalances(amountUsd, balances) {
   let rem = amountUsd;
-  for (const cb of appState.cashBalances || []) {
+  for (const cb of balances) {
     if (rem <= 0) break;
     const take = Math.min(cb.amountUsd, rem);
     cb.amountUsd = Number((cb.amountUsd - take).toFixed(2));
     rem -= take;
   }
-  appState.cashBalances = (appState.cashBalances || []).filter(c => c.amountUsd > 0.005);
+  appState.cashBalances = (appState.cashBalances || []).filter(c => !balances.includes(c) || c.amountUsd > 0.005);
 }
 
 function recordHistoryPoint() {
@@ -1611,166 +1314,191 @@ function recordHistoryPoint() {
 /* ==========================================================================
    5. 沙盘工具页（5–10年定投+奖金70/30推演 & 卫星个股估值矩阵，收纳于二级页不扰首页）
    ========================================================================== */
-function renderSandboxTab(summary) {
-  const sb = ui.sandbox;
-  const startCore = summary.coreUsd + summary.inTransitUsd;
-  const startSat = summary.satDirectUsd || 2000;
-  const startTbill = summary.tbillValueUsd + summary.cashEtfUsd;
+function timeline() {
+  return [
+    ...appState.transactions.map(t=>({date:t.date, title:t.symbol + (/sell/i.test(t.action)?' 卖出':' 买入'),amount:Math.abs(t.amount ?? t.quantity*t.price),tag:t.tag})),
+    ...appState.capitalFlows.map(t=>({date:t.date,title:t.type==='withdrawal'?'出金':'入金',amount:t.amountUsd,tag:t.tag})),
+    ...appState.dividends.map(t=>({date:t.date,title:t.symbol+' 税后收入',amount:t.netUsd})),
+    ...appState.tbills.map(t=>({date:t.purchaseDate,title:'短债认购',amount:t.costUsd})),
+    ...(appState.journal || []),
+    ...Object.values(appState.planLog || {}).map(date=>({date,title:'已完成定投计划'}))
+  ].sort((a,b)=>String(b.date).localeCompare(String(a.date)));
+}
 
-  let coreVal = startCore;
-  let satVal = startSat;
-  let tbillVal = startTbill;
-  let cumInvested = summary.investedUsd;
+function eventRow(t) {
+  return `<div class="split line"><span>${esc(t.title)}${t.tag ? ` <span class="tag-pill">${esc(t.tag)}</span>` : ''}<small>${esc(t.date)}</small></span><strong>${t.amount == null ? '' : money(t.amount)}</strong></div>`;
+}
 
-  const yearlyRows = [];
-  for (let y = 1; y <= sb.years; y++) {
-    const rCoreM = Math.pow(1 + sb.coreCagr / 100, 1 / 12) - 1;
-    for (let m = 0; m < 12; m++) {
-      coreVal = (coreVal + sb.monthlyUsd) * (1 + rCoreM);
-      cumInvested += sb.monthlyUsd;
+function tags() {
+  return `<select class="select-field" id="reason"><option value="">不加标签</option>${['按计划','再平衡','临时调整','继续观察'].map(x=>`<option>${x}</option>`).join('')}</select>`;
+}
+
+function renderReview() {
+  const rows = timeline();
+  const periods = [...new Set([monthKey(),...rows.map(t=>String(t.date).slice(0,7))])].sort().reverse();
+  const key = periods.some(p=>p.startsWith(ui.period || '!')) ? ui.period : monthKey();
+  const matches = t=>String(t.date).startsWith(key);
+  const sum = (list, fn)=>list.filter(matches).reduce((n,t)=>n+fn(t),0);
+  const net = sum(appState.capitalFlows,t=>t.amountUsd*(t.type==='withdrawal'?-1:1));
+  const income = sum(appState.dividends,t=>Number(t.netUsd));
+  const trades = appState.transactions.filter(matches);
+  const points = [...appState.historySnapshots].sort((a,b)=>a.date.localeCompare(b.date));
+  const first = points.filter(p=>p.date.slice(0,key.length)<key).at(-1);
+  const last = points.filter(matches).at(-1);
+  const entries = rows.filter(matches);
+  return `<section class="card">${heading('投资复盘',nav('income','股息与利息 →'))}
+    <select class="select-field period" aria-label="复盘周期" id="period">${[...new Set([...periods,...periods.map(m=>m.slice(0,4))])].map(p=>`<option value="${esc(p)}" ${p===key?'selected':''}>${esc(p)}${p.length===4?' 全年':''}</option>`).join('')}</select>
+    <div class="stats">${metric('净投入',money(net,true))}${metric('税后收入',money(income))}${metric('成交笔数',trades.length)}</div>
+    <small>${first && last ? `${esc(first.date)} 至 ${esc(last.date)} · 资产变化 ${money(last.valueUsd-first.valueUsd,true)} · 扣除期间净投入后 ${money(last.valueUsd-first.valueUsd-(last.investedUsd-first.investedUsd),true)}` : '积累跨期快照后可比较资产变化'}${ui.currency==='CNY'?' · 本页按当前汇率折算':''}</small>
+  </section>
+  <section class="card">${heading('随手记','<small>可只选标签</small>')}
+    <div class="note-row">${tags()}<input class="input-field" id="thought" aria-label="一句话手记" maxlength="100" placeholder="一句话，可留空"><button class="btn-primary" id="addThought">记下</button></div>
+  </section>
+  <section class="card">${heading('记录时间线','<small>交易自动收录</small>')}${entries.map(eventRow).join('')||'<p class="muted">这段时间还没有记录</p>'}</section>`;
+}
+
+function renderMore() {
+  return `<section class="card">${heading('更多工具')}
+    ${[['settings','偏好与计划','外观、首页、配置目标和五色规则'],['income','股息与利息','税后收入、按月汇总和补录'],['sandbox','模拟与测算','复利、压力测试与再平衡'],['import','导入与账本','CSV、备份、行情权限和加密同步']].map(([id,title,desc])=>`<button class="menu" data-go="${id}"><span>${title}<small>${desc}</small></span>→</button>`).join('')}
+  </section>`;
+}
+
+const optionalBlocks = { plan:'配置与定投', stocks:'持仓明细', cash:'现金与短债', recent:'最近记录' };
+function renderSettings(summary) {
+  const s=appState.settings, r=s.rules||{}, keys=Object.keys(groups);
+  const order=ui.sections || Object.keys(optionalBlocks);
+  const list=active(summary);
+  return `<section class="card">${heading('偏好与计划',nav('more','返回更多'))}
+    <div class="actions">${[['pine','松石墨绿'],['celadon','青瓷灰青'],['slate','深海灰蓝']].map(([id,name])=>`<button data-accent-choice="${id}" class="${ui.accent===id?'btn-primary':'btn-outline'}">${name}</button>`).join('')}</div>
+    <details><summary>自定义总览</summary><div id="modules">
+      ${[...new Set([...order,...Object.keys(optionalBlocks)])].filter(k=>Object.hasOwn(optionalBlocks,k)).map(k=>`<div class="split line"><label><input type="checkbox" value="${k}" ${order.includes(k)?'checked':''}> ${optionalBlocks[k]}</label><button class="btn-outline" data-up>上移</button></div>`).join('')}
+    </div></details>
+  </section>
+  <section class="card">${heading('月度计划与资产目标')}
+    <div class="form-grid">${field('day','每月定投日',s.monthlyDcaDay)}${field('planned','每月金额 (USD)',s.monthlyDcaAmountUsd || '')}${field('goal','目标资产 (USD)',s.goalUsd || '')}</div>
+    <small>月末不足天数时按最后一天计算。金额留空表示不设置。</small>
+  </section>
+  <section class="card">${heading('资产分类与目标','<small>合计 100%</small>')}
+    <div class="form-grid">${keys.map(k=>field(k,groups[k]+' %',s.targets[k])).join('')}</div>
+    ${list.map((h,i)=>`<label class="split line">${esc(h.symbol)}<select class="select-field period" id="group${i}">${keys.map(k=>`<option value="${k}" ${h.category===k?'selected':''}>${groups[k]}</option>`).join('')}</select></label>`).join('')}
+    <small>没有分类信息的新标的默认归入卫星资产。请按实际用途调整。</small>
+    <div class="form-grid">${field('focusSymbol','穿透关注标的（可选）',s.focusSymbol || summary.focus || '','text')}${field('weight','该标的在核心资产中的权重 %',s.coreSatWeightPct ?? 0)}</div>
+  </section>
+  <details class="card"><summary>五色规则阈值</summary><div class="form-grid">${field('dip','蓝灯回撤 %',r.dip ?? 10)}${field('deep','紫灯回撤 %',r.deep ?? 20)}${field('warm','黄灯 PE',r.warm ?? 24)}${field('hot','红灯 PE',r.hot ?? 26)}</div></details>
+  <button class="btn-primary" id="saveSettings">保存偏好与计划</button>`;
+}
+
+function bindTools(summary) {
+  get('period')?.addEventListener('change',()=>{ui.period=value('period');renderApp();});
+  get('addThought')?.addEventListener('click',()=>{
+    const tag=value('reason'), title=value('thought');
+    if (!tag && !title) return get('thought').focus();
+    (appState.journal ||= []).push({date:getTodayStr(),tag,title:title || '随手记'});
+    ui.period=monthKey();
+    saveState();
+    renderApp();
+  });
+  document.querySelectorAll('[data-up]').forEach(b=>b.onclick=()=>{
+    const row=b.parentElement;
+    if (row.previousElementSibling) row.parentElement.insertBefore(row,row.previousElementSibling);
+  });
+  document.querySelectorAll('[data-accent-choice]').forEach(b=>b.onclick=()=>{
+    ui.accent=b.dataset.accentChoice;
+    applyThemeAttributes();
+    savePrefs();
+    document.querySelectorAll('[data-accent-choice]').forEach(x=>x.className=x===b?'btn-primary':'btn-outline');
+  });
+  get('saveSettings')?.addEventListener('click',()=>{
+    const s=appState.settings;
+    const targets=Object.fromEntries(Object.keys(groups).map(k=>[k,num(k)]));
+    const pct=Object.values(targets);
+    const day=num('day'), planned=num('planned'), goal=num('goal'), weight=num('weight'), focus=value('focusSymbol').toUpperCase();
+    const dip=num('dip'), deep=num('deep'), warm=num('warm'), hot=num('hot');
+    if (pct.some(p=>p<0 || p>100) || Math.abs(pct.reduce((a,b)=>a+b,0)-100)>1e-6) return alert('各类目标应在 0 至 100 之间，合计为 100%');
+    if (!Number.isInteger(day) || day<1 || day>31 || planned<0 || goal<0 || weight<0 || weight>100 || (focus && !validSymbol(focus))) return alert('请检查日期、金额、标的与权重');
+    if (!(dip>0 && deep>dip && deep<=100 && warm>0 && hot>warm)) return alert('请检查回撤与市盈率阈值的顺序');
+    if (s.monthlyDcaDay!==day || s.monthlyDcaAmountUsd!==planned) {
+      appState.monthlyCycle = {...cycleForMonth(),dueDate:'',plannedUsd:planned};
     }
-    // 年度奖金 70% SPY / 30% Direct T-Bills
-    coreVal += sb.annualBonusUsd * 0.7;
-    tbillVal = tbillVal * (1 + sb.tbillYield / 100) + sb.annualBonusUsd * 0.3;
-    cumInvested += sb.annualBonusUsd;
-    satVal = satVal * (1 + sb.satCagr / 100);
+    Object.assign(s,{targets,monthlyDcaDay:day,monthlyDcaAmountUsd:planned,goalUsd:goal,coreSatWeightPct:weight,focusSymbol:focus,rules:{dip,deep,warm,hot}});
+    s.categories ||= {};
+    active(summary).forEach((h,i)=>{s.categories[h.symbol]=value('group'+i);});
+    ui.sections=[...document.querySelectorAll('#modules input:checked')].map(x=>x.value);
+    savePrefs();
+    saveState();
+    navigate('overview');
+  });
+}
 
-    const endTotal = coreVal + satVal + tbillVal;
-    const directSatShare = endTotal > 0 ? (satVal / endTotal) * 100 : 0;
-    const lookThroughSat = endTotal > 0 ? ((satVal + coreVal * 0.065) / endTotal) * 100 : 0;
-
-    yearlyRows.push({
-      year: y,
-      cumInvested,
-      endTotal,
-      profit: endTotal - cumInvested,
-      directSatShare,
-      lookThroughSat,
-      tbillVal
-    });
-  }
-
-  const finalRow = yearlyRows[yearlyRows.length - 1];
-
-  // MSFT 远期 EPS × P/E 简明矩阵
-  const epsList = [14, 16, 18, 20, 22];
-  const peList = [20, 24, 28, 32, 36];
-
-  return `
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">长线定投 & 奖金 70/30 分流复利沙盘</h2>
-          <span class="card-subtitle">直观推演每月月度资金买 SPY + 奖金配免税 T-Bills 如何自然稀释单一个股集中度</span>
-        </div>
-        <span class="num" style="font-size:15px; font-weight:500; color:var(--accent);">
-          第 ${sb.years} 年末预计：${formatMoney(convertDisplay(finalRow.endTotal), ui.currency)}
-        </span>
-      </div>
-
-      <div class="form-grid" style="margin-bottom:14px;">
-        <div>
-          <label class="field-label">推演年限 (${sb.years} 年)</label>
-          <input type="range" min="3" max="10" value="${sb.years}" id="sbYears" style="width:100%; accent-color:var(--accent);" />
-        </div>
-        <div>
-          <label class="field-label">月定投 SPY (USD)</label>
-          <input type="number" class="input-field num" id="sbMonthly" value="${sb.monthlyUsd}" />
-        </div>
-        <div>
-          <label class="field-label">年度奖金总额 (70/30分流)</label>
-          <input type="number" class="input-field num" id="sbBonus" value="${sb.annualBonusUsd}" />
-        </div>
-        <div>
-          <label class="field-label">假设标普年化 %</label>
-          <input type="number" step="0.5" class="input-field num" id="sbCoreCagr" value="${sb.coreCagr}" />
-        </div>
-      </div>
-
-      <div class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>年度</th>
-              <th class="align-right">累计本金</th>
-              <th class="align-right">期末总资产</th>
-              <th class="align-right">累计净收益</th>
-              <th class="align-right">B池美债储备</th>
-              <th class="align-right">直持 MSFT 占比 (含穿透)</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${yearlyRows.map(r => `
-              <tr>
-                <td class="num">第 ${r.year} 年</td>
-                <td class="align-right num">${formatMoney(convertDisplay(r.cumInvested), ui.currency)}</td>
-                <td class="align-right num"><strong>${formatMoney(convertDisplay(r.endTotal), ui.currency)}</strong></td>
-                <td class="align-right num gain">${formatMoney(convertDisplay(r.profit), ui.currency, true)}</td>
-                <td class="align-right num">${formatMoney(convertDisplay(r.tbillVal), ui.currency)}</td>
-                <td class="align-right num">${r.directSatShare.toFixed(1)}% <span class="muted">(${r.lookThroughSat.toFixed(1)}%)</span></td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">卫星个股远期盈利 (EPS) × 市盈率 (P/E) 估值定位矩阵（示例）</h2>
-          <span class="card-subtitle">演示如何用远期 EPS 与 P/E 区间设定买入/减仓参考边界</span>
-        </div>
-      </div>
-      <div class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>NTM EPS \\ 远期 P/E</th>
-              ${peList.map(pe => `<th class="align-right num">${pe}x PE</th>`).join('')}
-            </tr>
-          </thead>
-          <tbody>
-            ${epsList.map(eps => `
-              <tr>
-                <td class="num"><strong>$${eps.toFixed(1)}</strong> ${eps === 13.0 ? '<span class="tag-pill">当前市场一致预期</span>' : ''}</td>
-                ${peList.map(pe => {
-                  const p = eps * pe;
-                  let tag = '';
-                  if (p <= 340) tag = 'warn-text';
-                  else if (p >= 600) tag = 'gain';
-                  return `<td class="align-right num ${tag}">$${p.toFixed(0)}</td>`;
-                }).join('')}
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-      <div class="footnote-box">
-        金色数字为 <span class="num">≤ $340</span> 极端错杀补仓触发区；绿色数字为 <span class="num">≥ $600</span> 高位分批减仓参考区；中间区间维持 5 股静默持有。
-      </div>
-    </section>
-  `;
+function renderSandboxTab(s) {
+  const sb=ui.sandbox;
+  const monthly=sb.monthlyUsd ?? appState.settings.monthlyDcaAmountUsd ?? 0;
+  const projection = rate => {
+    let end=s.totalValueUsd;
+    for(let i=0;i<sb.years*12;i++){
+      end=end*Math.pow(1+rate/100,1/12)+monthly;
+      if (i%12===11) end+=sb.annualBonusUsd;
+    }
+    return money(end);
+  };
+  const target = sb.annualSpend && sb.drawRate ? sb.annualSpend / (sb.drawRate / 100) : 0;
+  const after = s.defenseUsd + (s.coreUsd+s.satelliteUsd)*(1+sb.shock/100);
+  const gap = s.allocations.map(a=>Math.max(0,(s.totalValueUsd+sb.extra)*a.targetPct/100-a.valueUsd));
+  const totalGap = gap.reduce((a,b)=>a+b,0);
+  return `<section class="card">${heading('长期复利模拟',nav('more','返回更多'))}
+    <small>从当前总资产出发，按月末投入和年末追加估算。仅为假设，未计税费。</small>
+    <div class="form-grid">${field('years','年数',sb.years)}${field('monthlyUsd','每月投入 (USD)',monthly)}${field('annualBonusUsd','每年追加 (USD)',sb.annualBonusUsd)}${field('coreCagr','假设年化 %',sb.coreCagr)}</div>
+    <div class="stats">${[-3,0,3].map((offset,i)=>metric(['保守','中性','乐观'][i]+' · '+(sb.coreCagr+offset)+'%',projection(sb.coreCagr+offset))).join('')}</div>
+    <small>${sb.years} 年后 · 本期新增投入 ${money((monthly*12+sb.annualBonusUsd)*sb.years)}</small>
+  </section>
+  <section class="card">${heading('压力测试')}
+    <div class="form-grid">${field('shock','核心与卫星变动 %',sb.shock)}${field('fxShock','美元兑人民币变动 %',sb.fxShock)}</div>
+    <p>防守资产美元价值不变，变动后资产为 <strong>${formatMoney(after)} / ${formatMoney(after*s.fx*(1+sb.fxShock/100),'CNY')}</strong></p>
+  </section>
+  <section class="card">${heading('新增资金分配',nav('settings','设置目标'))}
+    ${field('extra','待分配 (USD)',sb.extra)}
+    <div class="stats">${s.allocations.map((a,i)=>metric(a.label,money(totalGap?gap[i]/totalGap*sb.extra:0))).join('')}</div>
+    <small>按各类资产距目标金额的缺口比例分配，仅做测算，不写入账本。</small>
+  </section>
+  <details class="card"><summary>支出与资产目标测算</summary>
+    <div class="form-grid">${field('annualSpend','假设年支出 (USD)',sb.annualSpend || '')}${field('drawRate','假设年提取率 %',sb.drawRate || '')}</div>
+    ${target ? `<p>年支出 ÷ 提取率 = ${money(target)} · 当前进度 ${(s.totalValueUsd / target * 100).toFixed(1)}%</p>` : ''}
+    <small>简单比例推算，未考虑通胀和收益变化。</small>
+  </details>
+  <details class="card"><summary>估值矩阵 · EPS × PE</summary><div class="form-grid">${field('eps','假设每股收益 (USD)',sb.eps || '')}${field('pe','假设市盈率',sb.pe || '')}</div>
+    ${sb.eps && sb.pe ? [0.8,1,1.2].map(x=>`<div class="split line">EPS ${(sb.eps*x).toFixed(2)}${[0.8,1,1.2].map(y=>`<span>${(sb.pe*y).toFixed(1)}×<small>${formatMoney(sb.eps*x*sb.pe*y)}</small></span>`).join('')}</div>`).join(''):''}
+  </details>`;
 }
 
 function bindSandboxEvents() {
-  const bind = (id, field) => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.addEventListener('change', () => {
-      ui.sandbox[field] = Number(el.value) || 0;
-      renderApp();
-    });
-  };
-  bind('sbYears', 'years');
-  bind('sbMonthly', 'monthlyUsd');
-  bind('sbBonus', 'annualBonusUsd');
-  bind('sbCoreCagr', 'coreCagr');
+  document.querySelectorAll('#mainView input').forEach(input=>input.onchange=()=>{
+    const k=input.id, n=Number(input.value);
+    if (k==='years' ? !(Number.isInteger(n) && n>0 && n<=60) : n<(['shock','fxShock'].includes(k)?-100:k==='coreCagr'?-97:0) || n>1e10) {
+      alert('请检查参数，年数为 1 至 60 的整数，投入不能为负。');
+    } else ui.sandbox[k]=n;
+    const expanded=[...get('mainView').querySelectorAll('details')].map(d=>d.open);
+    renderApp();
+    get('mainView').querySelectorAll('details').forEach((d,i)=>d.open=expanded[i]);
+  });
 }
 
-/* ==========================================================================
-   轻量弹窗交互（完成本月定投 / 一键记入在途资金建仓 / 快速更新价格 / 补录股息）
-   ========================================================================== */
+function navigate(tab, symbol='') {
+  ui.tab=tab;
+  ui.selectedSymbol=symbol;
+  ui.showHomeChart=false;
+  renderApp();
+  window.scrollTo(0,0);
+}
+
+function validSymbol(sym) { return /^[A-Z0-9][A-Z0-9.\-]{0,11}$/.test(sym); }
+
+function setPrice(sym, price, origin) {
+  if (!(price>0 && Number.isFinite(price))) return;
+  const quotes=appState.market.quotes;
+  quotes[sym]={...quotes[sym],name:quotes[sym]?.name || sym,price,quoteDate:getTodayStr(),origin,
+    dayChangePct:null,premarketPrice:null,postmarketPrice:null};
+}
+
 function showModal(innerHtml, onMount) {
   const host = document.getElementById('modalHost');
   host.innerHTML = `
@@ -1790,33 +1518,27 @@ function showModal(innerHtml, onMount) {
 function closeModal() {
   const host = document.getElementById('modalHost');
   host.classList.add('hidden');
+  host.oninput = null;
   host.innerHTML = '';
 }
 
 function openCompleteCycleModal() {
-  const curCore = appState.market?.quotes?.SPY?.price || 600;
-  showModal(`
-    <h3 class="card-title" style="margin-bottom:10px;">标记本月定投已完成</h3>
-    <div style="margin-bottom:12px;">
-      <label class="field-label">记录本月 SPY 实际成交均价 (USD)</label>
-      <input type="number" step="0.01" class="input-field num" id="modalFillPrice" value="${curCore}" />
-    </div>
-    <div style="display:flex; justify-content:flex-end; gap:8px;">
-      <button type="button" class="btn-outline" id="modalCancel">取消</button>
-      <button type="button" class="btn-primary" id="modalConfirm">确认完成</button>
-    </div>
-  `, () => {
-    document.getElementById('modalCancel').addEventListener('click', closeModal);
-    document.getElementById('modalConfirm').addEventListener('click', () => {
-      const fp = Number(document.getElementById('modalFillPrice').value) || curCore;
-      appState.monthlyCycle.completed = true;
-      appState.monthlyCycle.completedAt = getTodayStr().slice(5);
-      appState.monthlyCycle.actualFillPrice = fp;
-      (appState.monthlyCycle.todos || []).forEach(t => { t.done = true; });
+  showModal(`${heading('完成本月计划')}<p>只记录执行状态，不会新增交易或扣款。</p>
+    ${field('modalFillPrice','成交均价（美元，可不填）','','number','min="0"')}
+    <div class="actions"><button class="btn-outline" id="modalCancel">取消</button><button class="btn-primary" id="modalConfirm">确认完成</button></div>`, () => {
+    get('modalCancel').onclick = closeModal;
+    get('modalConfirm').onclick = () => {
+      const cycle = cycleForMonth();
+      cycle.completed = true;
+      cycle.completedAt = getTodayStr();
+      cycle.actualFillPrice = num('modalFillPrice') > 0 ? num('modalFillPrice') : null;
+      cycle.todos.forEach(t => { t.done = true; });
+      appState.monthlyCycle = cycle;
+      appState.planLog = { ...appState.planLog, [cycle.cycleKey]: cycle.completedAt };
       saveState();
       closeModal();
       renderApp();
-    });
+    };
   });
 }
 
@@ -1872,6 +1594,8 @@ function openConvertAchModal(summary) {
       }
       const qty = amt / price;
 
+      lastEntry = null;
+      ui.csvPreview = null;
       appState.transactions.push({
         id: `tx-ach-core-${Date.now()}`,
         date: getTodayStr(),
@@ -1886,10 +1610,10 @@ function openConvertAchModal(summary) {
         fxCnyAtTx: ui.fxInfo.rate
       });
       if (!Object.hasOwn(appState.market.quotes, symbol)) {
-        appState.market.quotes[symbol] = { name: symbol, category: 'core', price };
+        appState.market.quotes[symbol] = { name: symbol, category: 'core', price, origin: '成交价', quoteDate: getTodayStr() };
       }
       balance.amountUsd = Number((balance.amountUsd - amt).toFixed(2));
-      appState.cashBalances = appState.cashBalances.filter(item => item.amountUsd > 0.005);
+      appState.cashBalances = appState.cashBalances.filter(item => item !== balance || item.amountUsd > 0.005);
       if (appState.monthlyCycle?.todos?.[0]) appState.monthlyCycle.todos[0].done = true;
       recordHistoryPoint();
       saveState();
@@ -1899,156 +1623,46 @@ function openConvertAchModal(summary) {
   });
 }
 
-function openEditSpEpsModal() {
-  if (!appState.market) appState.market = { quotes: {}, sp500: {} };
-  if (!appState.market.sp500) appState.market.sp500 = {};
+function openEditSpEpsModal() { openQuickQuoteModal(true); }
+
+function openQuickQuoteModal(indexOnly = false) {
   const sp = appState.market.sp500;
-  const curSp = Number(sp.current) || 7047;
-  const high52w = Number(sp.high52w) || 7816;
-  const epsBase = Number(sp.forwardEpsConsensus) || 280;
-  const previewPe = (curSp / epsBase).toFixed(1);
-
-  showModal(`
-    <h3 class="card-title" style="margin-bottom:6px;">调整标普 500 一致预期远期 EPS 基准</h3>
-    <div class="muted" style="font-size:12px; margin-bottom:12px;">
-      红绿灯远期 P/E 由「标普 500 现值 ÷ 一致预期远期 EPS」自动推算。每季度财报季结束后，可在此更新市场一致预期 EPS（如 FactSet / Yardeni 口径）。
-    </div>
-    <div class="form-grid" style="margin-bottom:12px;">
-      <div>
-        <label class="field-label">当前标普 500 现值</label>
-        <input type="number" step="1" class="input-field num" id="epsSpCur" value="${curSp}" />
-      </div>
-      <div>
-        <label class="field-label">一致预期远期 EPS ($)</label>
-        <input type="number" step="0.5" class="input-field num" id="epsBaseInput" value="${epsBase}" />
-      </div>
-      <div>
-        <label class="field-label">标普 52 周最高点</label>
-        <input type="number" step="1" class="input-field num" id="epsSpHigh" value="${high52w}" />
-      </div>
-    </div>
-    <div class="footnote-box" id="epsPreviewBox" style="margin-top:0; margin-bottom:14px;">
-      推算远期 P/E：<strong class="num">${previewPe}x</strong>
-    </div>
-    <div style="display:flex; justify-content:flex-end; gap:8px;">
-      <button type="button" class="btn-outline" id="modalCancel">取消</button>
-      <button type="button" class="btn-primary" id="modalSaveEps">保存基准并重算红绿灯</button>
-    </div>
-  `, () => {
-    const curInput = document.getElementById('epsSpCur');
-    const epsInput = document.getElementById('epsBaseInput');
-    const highInput = document.getElementById('epsSpHigh');
-    const previewBox = document.getElementById('epsPreviewBox');
-
-    const refreshPreview = () => {
-      const c = Number(curInput.value) || curSp;
-      const e = Number(epsInput.value) || epsBase;
-      const h = Number(highInput.value) || high52w;
-      const pe = e > 0 ? Number((c / e).toFixed(1)) : 0;
-      const sig = evaluateTrafficLight({ current: c, high52w: h, forwardEpsConsensus: e, forwardPe: pe });
-      previewBox.innerHTML = `推算远期 P/E：<strong class="num">${pe.toFixed(1)}x</strong> · 对应灯色：<strong>${escapeHtml(sig.badge)}</strong>`;
+  const quotes = appState.market.quotes;
+  const syms = indexOnly ? [] : collectLedgerSymbols(appState);
+  showModal(`${heading('价格与估值指标')}
+    <div class="form-grid">${syms.map((sym,i)=>field('price'+i,sym+' 现价 (USD)',quotes[sym]?.price || '')).join('')}
+    ${field('qqSpCur','标普 500 现值',sp.current || '')}
+    ${field('qqSpHigh','52 周最高点',sp.high52w || '')}
+    ${field('qqSpEps','预期每股收益 (USD)',sp.forwardEpsConsensus || '')}</div>
+    <p class="muted" id="previewPe"></p>
+    <div class="actions"><button class="btn-outline" id="modalCancel">取消</button><button class="btn-primary" id="modalSaveQuote">保存</button></div>`,()=>{
+    const preview = () => {
+      const current = num('qqSpCur'), high = num('qqSpHigh'), eps = num('qqSpEps');
+      get('previewPe').textContent = high && current > high ? '最高点不能低于现值' : current && eps ? '远期 PE '+(current/eps).toFixed(1) : '缺少估值数据，暂不判断灯色';
     };
-    curInput.addEventListener('input', refreshPreview);
-    epsInput.addEventListener('input', refreshPreview);
-    highInput.addEventListener('input', refreshPreview);
-    refreshPreview();
-
-    document.getElementById('modalCancel').addEventListener('click', closeModal);
-    document.getElementById('modalSaveEps').addEventListener('click', () => {
-      const c = Number(curInput.value) || curSp;
-      const e = Number(epsInput.value) || epsBase;
-      const h = Number(highInput.value) || high52w;
-      if (e <= 0) return;
-      sp.current = c;
-      sp.high52w = h;
-      sp.forwardEpsConsensus = e;
-      sp.forwardPe = Number((c / e).toFixed(1));
-      saveState();
-      closeModal();
-      renderApp();
-    });
-  });
-}
-
-function openQuickQuoteModal() {
-  if (!appState.market) appState.market = { quotes: {}, sp500: {} };
-  if (!appState.market.quotes) appState.market.quotes = {};
-  if (!appState.market.sp500) appState.market.sp500 = {};
-  const q = appState.market.quotes;
-  const sp = appState.market.sp500;
-  const syms = collectLedgerSymbols(appState);
-  const epsBase = Number(sp.forwardEpsConsensus) || 280;
-  const curSp = Number(sp.current) || 7047;
-  const curHigh = Number(sp.high52w) || 7816;
-  const curPe = Number(sp.forwardPe) || Number((curSp / epsBase).toFixed(1));
-
-  const symFieldsHtml = syms.map(sym => `
-      <div>
-        <label class="field-label">${escapeHtml(sym)} 现价 ($)</label>
-        <input type="number" step="0.01" class="input-field num" data-qq-sym="${escapeHtml(sym)}" value="${Number(q[sym]?.price) || ''}" />
-      </div>
-  `).join('');
-
-  showModal(`
-    <h3 class="card-title" style="margin-bottom:8px;">更新最新收盘价与标普红绿灯指标</h3>
-    <div class="form-grid" style="margin-bottom:12px;">
-      ${symFieldsHtml}
-      <div>
-        <label class="field-label">标普500 指数现值</label>
-        <input type="number" step="1" class="input-field num" id="qqSpCur" value="${curSp}" />
-      </div>
-      <div>
-        <label class="field-label">标普 52 周最高点</label>
-        <input type="number" step="1" class="input-field num" id="qqSpHigh" value="${curHigh}" />
-      </div>
-      <div>
-        <label class="field-label">一致预期远期 EPS ($)</label>
-        <input type="number" step="0.5" class="input-field num" id="qqSpEps" value="${epsBase}" />
-      </div>
-      <div>
-        <label class="field-label">标普远期 P/E (倍)</label>
-        <input type="number" step="0.1" class="input-field num" id="qqSpPe" value="${curPe}" />
-      </div>
-    </div>
-    <div style="display:flex; justify-content:flex-end; gap:8px;">
-      <button type="button" class="btn-outline" id="modalCancel">取消</button>
-      <button type="button" class="btn-primary" id="modalSaveQuote">更新并重算灯色</button>
-    </div>
-  `, () => {
-    const spCurEl = document.getElementById('qqSpCur');
-    const spEpsEl = document.getElementById('qqSpEps');
-    const spPeEl = document.getElementById('qqSpPe');
-    const syncPe = () => {
-      const c = Number(spCurEl.value);
-      const e = Number(spEpsEl.value);
-      if (c > 0 && e > 0) spPeEl.value = (c / e).toFixed(1);
-    };
-    spCurEl.addEventListener('input', syncPe);
-    spEpsEl.addEventListener('input', syncPe);
-
-    document.getElementById('modalCancel').addEventListener('click', closeModal);
-    document.getElementById('modalSaveQuote').addEventListener('click', () => {
-      document.querySelectorAll('[data-qq-sym]').forEach(input => {
-        const sym = input.dataset.qqSym;
-        const val = Number(input.value);
-        if (val > 0) {
-          if (!q[sym]) {
-            q[sym] = { name: sym, category: sym === 'SPY' ? 'core' : (sym === 'BIL' ? 'cash' : 'satellite') };
-          }
-          q[sym].price = val;
+    get('modalHost').oninput = preview;
+    preview();
+    get('modalCancel').onclick = closeModal;
+    get('modalSaveQuote').onclick = () => {
+      const current = num('qqSpCur'), high = num('qqSpHigh'), eps = num('qqSpEps');
+      if (high && current > high || [...get('modalHost').querySelectorAll('input')].some(input=>input.value && Number(input.value)<=0)) return alert('请核对报价和最高点');
+      let changed = false;
+      syms.forEach((sym,i)=>{
+        const price = num('price'+i);
+        if (price > 0 && price !== quotes[sym]?.price) {
+          setPrice(sym,price,'手动');
+          changed = true;
         }
       });
-      sp.current = Number(spCurEl.value) || sp.current;
-      sp.high52w = Number(document.getElementById('qqSpHigh').value) || sp.high52w;
-      const newEps = Number(spEpsEl.value);
-      if (newEps > 0) sp.forwardEpsConsensus = newEps;
-      sp.forwardPe = Number(spPeEl.value) || (sp.current && sp.forwardEpsConsensus ? Number((sp.current / sp.forwardEpsConsensus).toFixed(1)) : sp.forwardPe);
-      appState.market.asOf = getTodayStr();
-      recordHistoryPoint();
+      if (current && current !== sp.current) Object.assign(sp,{current,indexDate:getTodayStr(),cached:false});
+      if (high) sp.high52w = high;
+      if (eps) sp.forwardEpsConsensus = eps;
+      if (eps && current) sp.forwardPe = current / eps;
+      if (changed) {lastEntry=null;recordHistoryPoint();}
       saveState();
       closeModal();
       renderApp();
-    });
+    };
   });
 }
 
@@ -2061,16 +1675,16 @@ function openAddDividendModal() {
         <input type="date" class="input-field num" id="mdDate" value="${getTodayStr()}" />
       </div>
       <div>
-        <label class="field-label">标的 (SPY / MSFT / T-BILL)</label>
-        <input type="text" class="input-field num" id="mdSym" value="SPY" />
+        <label class="field-label">标的（短债可填 T-BILL）</label>
+        <input type="text" class="input-field num" id="mdSym" value="" />
       </div>
       <div>
         <label class="field-label">税前金额 (USD)</label>
-        <input type="number" step="0.01" class="input-field num" id="mdGross" value="3.50" />
+        <input type="number" step="0.01" class="input-field num" id="mdGross" value="" />
       </div>
       <div>
         <label class="field-label">预扣税 (USD, T-bill填0)</label>
-        <input type="number" step="0.01" class="input-field num" id="mdTax" value="0.35" />
+        <input type="number" step="0.01" class="input-field num" id="mdTax" value="" />
       </div>
     </div>
     <div style="display:flex; justify-content:flex-end; gap:8px;">
@@ -2081,14 +1695,17 @@ function openAddDividendModal() {
     document.getElementById('modalCancel').addEventListener('click', closeModal);
     document.getElementById('modalSaveDiv').addEventListener('click', () => {
       const date = document.getElementById('mdDate').value || getTodayStr();
-      const sym = (document.getElementById('mdSym').value || 'SPY').trim().toUpperCase();
+      const sym = document.getElementById('mdSym').value.trim().toUpperCase();
       const gross = Math.max(0, Number(document.getElementById('mdGross').value) || 0);
       const tax = Math.max(0, Number(document.getElementById('mdTax').value) || 0);
+      if (!validSymbol(sym) || !gross || tax > gross) return alert('请检查标的和金额');
+      rememberEntry();
+      ui.csvPreview = null;
       appState.dividends.push({
         id: `manual-div-${Date.now()}`,
         date,
         symbol: sym,
-        sourceType: sym.includes('BILL') ? 'tbill' : (sym === 'SPY' ? 'core' : 'stock'),
+        sourceType: sym.includes('BILL') ? 'tbill' : (appState.settings.categories?.[sym] === 'core' ? 'core' : 'stock'),
         grossUsd: gross,
         withholdingUsd: tax,
         netUsd: Math.max(0, gross - tax)
@@ -2107,26 +1724,30 @@ async function bootstrap() {
   loadPrefs();
   await loadInitialState();
 
+  document.addEventListener('click', e=>{
+    if (e.target.closest('[data-undo]')) return undoEntry();
+    const target = e.target.closest('[data-go],[data-open-sym]');
+    if (target) navigate(target.dataset.go || 'detail',target.dataset.openSym);
+  });
+  document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeModal(); });
+  get('btnMask').onclick=()=>{
+    const masked = !get('workspace').hidden;
+    get('workspace').hidden = masked;
+    get('privacyCover').hidden = !masked;
+    get('btnMask').textContent = masked?'显示':'遮挡';
+    get('btnMask').setAttribute('aria-pressed',String(masked));
+    closeModal();
+  };
   // 顶栏全局事件绑定
   document.querySelectorAll('.nav-tab').forEach(btn => {
     btn.addEventListener('click', () => {
-      ui.tab = btn.dataset.tab;
-      renderApp();
+      navigate(btn.dataset.tab);
     });
   });
 
   document.querySelectorAll('[data-curr]').forEach(btn => {
     btn.addEventListener('click', () => {
       ui.currency = btn.dataset.curr;
-      savePrefs();
-      renderApp();
-    });
-  });
-
-  document.querySelectorAll('[data-swatch]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      ui.accent = btn.dataset.swatch;
-      applyThemeAttributes();
       savePrefs();
       renderApp();
     });
@@ -2169,9 +1790,16 @@ async function runLiveSync(forceFx) {
   const ledgerAtStart = appState;
   const includeHoldings = ui.liveHoldingsQuotes;
   let retryWithCurrentState = false;
-  const targetSymbols = ui.liveHoldingsQuotes ? collectLedgerSymbols(appState) : [];
+  let targetSymbols = [];
+  if (ui.liveHoldingsQuotes && !blocked) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_STATE_KEY));
+      const local = new Set(collectLedgerSymbols(saved));
+      targetSymbols = collectLedgerSymbols(appState).filter(sym => local.has(sym));
+    } catch (_) { /* 仅发送已存入本机账本的持仓代码 */ }
+  }
   ui.liveSync = { ...ui.liveSync, status: 'loading', includesHoldings: targetSymbols.length > 0 };
-  renderApp();
+  renderApp('refresh');
 
   try {
     const initialMarket = baseServerState?.market;
@@ -2208,7 +1836,7 @@ async function runLiveSync(forceFx) {
     ui.liveSync = { status: 'error', includesHoldings: targetSymbols.length > 0 };
   } finally {
     liveSyncInFlight = false;
-    renderApp();
+    renderApp('refresh');
     if (retryWithCurrentState) runLiveSync(false);
   }
 }
