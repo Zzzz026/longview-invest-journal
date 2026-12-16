@@ -16,8 +16,8 @@ import {
   confirmedRound,
   validAccumulation,
   snapshotDrawdown
-} from './finance.js?v=20261216-device';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261216-device';
+} from './finance.js?v=20261216-flows';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261216-flows';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -26,7 +26,7 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261216-device';
+} from './market-fx.js?v=20261216-flows';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -34,7 +34,7 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261216-device';
+} from './cloud-sync.js?v=20261216-flows';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
@@ -1680,13 +1680,63 @@ function strategyEstimate(model,summary) {
   </details>`;
 }
 
-function entryForm() {
+function flowReview(summary) {
+  const sorted=[...appState.capitalFlows].sort((a,b)=>String(b.date).localeCompare(String(a.date)));
+  const lines=sorted.map(f=>{
+    const out=f.type==='withdrawal';
+    const account=f.account==='Bank'?'银行':f.account==='Schwab'?'券商':'原账户';
+    const rate=Number(f.fxCnyAtTx);
+    return `<div class="split line"><span>${esc(f.date)} · ${out?'出金':f.historical?'补录历史入金':'入金'}
+      <small>${account} · ${rate>0?'汇率 '+rate.toFixed(4):'未记录汇率'}</small></span>
+      <strong>${formatMoney((out?-1:1)*Number(f.amountUsd),'USD',true)}</strong></div>`;
+  });
+  return `<details id="flowReview"><summary>核对出入金 · ${sorted.length} 笔</summary>
+    <p>以美元核对。外部入金减出金等于累计净投入。买卖、内部转账不计入。资产与净投入的差额是累计回报，正常情况下可以不同。</p>
+    <div class="split line">总资产<strong>${formatMoney(summary.totalValueUsd,'USD')}</strong></div>
+    <div class="split line">净投入<strong>${formatMoney(summary.investedUsd,'USD')}</strong></div>
+    <div class="split line">差额<strong>${formatMoney(summary.totalReturnUsd,'USD',true)}</strong></div>
+    ${lines.join('') || '<small>暂无出入金流水，请对照原始账单。</small>'}</details>`;
+}
+
+function sameDeposit(date,amount) {
+  return appState.capitalFlows.some(f=>f.type!=='withdrawal' && f.date===date &&
+    Math.round(Number(f.amountUsd)*100)===Math.round(amount*100));
+}
+
+function backfillDeposit(common,amount) {
+  const {date,fxCnyAtTx:fx}=common;
+  if (!Number.isSafeInteger(Math.round(amount*100)) || Math.abs(amount*100-Math.round(amount*100))>1e-6 ||
+      !Number.isFinite(amount*fx) || amount<0.01)
+    return alert('请填写有效入金金额，最多两位小数。');
+  if (sameDeposit(date,amount)) return alert('已有同日同金额入金，请先核对出入金，不重复补录。');
+  const before=computePortfolioSummary(appState,ui.fxInfo.rate,getTodayStr()).investedUsd;
+  if (!confirm(`确认补录 ${date} 的外部入金 ${formatMoney(amount,'USD')}，汇率 ${fx}？\n净投入从 ${formatMoney(before,'USD')} 变为 ${formatMoney(before+amount,'USD')}。现金、股数和总资产不变。请确认该款未计入其他入金。`)) return;
+  const next=structuredClone(appState);
+  next.capitalFlows.push({...common,type:'deposit',amountUsd:amount,historical:true});
+  // 重算已有快照的投入，不虚构历史市值，避免重复累加已校准的本金。
+  for (const point of next.historySnapshots) {
+    if (point.date<date) continue;
+    const invested=next.capitalFlows.reduce((sum,f)=>f.date<=point.date?
+      sum+(f.type==='withdrawal'?-1:1)*Number(f.amountUsd):sum,0);
+    if (!Number.isFinite(invested)) return alert('原出入金流水异常，请核对后再补录。');
+    point.investedUsd=Number(invested.toFixed(2));
+  }
+  recordHistoryPoint(next);
+  if (blocked) return alert('当前页面已暂停保存，请先核对本机账本。');
+  try {storeLedger(next);} catch (_) {return alert('补录未保存，请核对本机存储或其他页面的修改。');}
+  rememberEntry();
+  appState=next;
+  ui.csvPreview=null;
+  navigate('overview');
+}
+
+function entryForm(summary) {
   return `<section class="card">
     ${heading('记一笔',nav('income','股息与利息 →'))}
     <form id="manualEntryForm">
       <div class="form-grid">
         <label><span class="field-label">类型</span><select class="select-field" id="meKind">
-          <option value="buy">买入</option><option value="sell">卖出</option><option value="deposit">入金</option><option value="withdrawal">出金</option><option value="tbill">短债认购</option>
+          <option value="buy">买入</option><option value="sell">卖出</option><option value="deposit">入金</option><option value="pastDeposit">补录历史入金（不加现金）</option><option value="withdrawal">出金</option><option value="tbill">短债认购</option>
         </select></label>
         ${field('meDate','日期',getTodayStr(),'date','required')}
         <label><span class="field-label">理由（可选）</span>${tags()}</label>
@@ -1697,6 +1747,7 @@ function entryForm() {
       <div class="form-grid">${field('meAmount','金额 (USD)，交易可按股数推算')}${field('meFx','交易日汇率，默认当前汇率',ui.fxInfo.rate.toFixed(4))}</div>
       <div class="actions"><button class="btn-primary" id="btnSubmitManual" type="submit">保存记录</button><small id="manualHint">买入从可用现金扣除，余额不足时先提示</small></div>
     </form>
+    ${flowReview(summary)}
   </section>`;
 }
 
@@ -1707,12 +1758,15 @@ function manualEntry(e) {
   const fx=num('meFx'), trade=['buy','sell'].includes(kind);
   const amount=num('meAmount') || (trade ? qty*price : 0);
   const credit=kind==='deposit' || kind==='sell';
-  const account=['deposit','withdrawal'].includes(kind)?value('meAccount'):'Schwab';
+  const account=['deposit','pastDeposit','withdrawal'].includes(kind)?value('meAccount'):'Schwab';
   const settled=appState.cashBalances.filter(c=>c.status==='settled' && c.amountUsd>0 && (account==='Bank'?c.account==='Bank':['Schwab','Demo Broker'].includes(c.account)));
   const cash=settled.reduce((n,c)=>n+Number(c.amountUsd),0);
   const id='manual-'+crypto.randomUUID();
   const common={id,date,tag,account,fxCnyAtTx:fx};
   if (!date || date>getTodayStr() || !(fx>0 && amount>0 && Number.isFinite(amount))) return alert('请核对日期、金额和汇率');
+  if (kind==='pastDeposit') return backfillDeposit(common,amount);
+  if (kind==='deposit' && sameDeposit(date,amount) &&
+      !confirm('已有同日同金额入金。确认这是另一笔独立到账，并且需要增加现金吗？')) return;
   if (trade && (!validSymbol(sym) || price<=0 || qty<0 || (qty && Math.abs(amount-price*qty)>0.01))) return alert('请填写代码、成交价，并核对股数和金额');
   if (kind==='sell') {
     const owned=computePortfolioSummary({...appState,transactions:appState.transactions.filter(t=>t.date<=date)},fx,date).holdings.find(h=>h.symbol===sym);
@@ -2203,7 +2257,7 @@ const syncFields={
   reserveAllocation:'加仓标记',roundStart:'本轮起始日',merged:'合并补仓',blue:'蓝灯',p20:'紫灯 20%',p25:'紫灯 25%',p30:'紫灯 30%',p40:'紫灯 40%',
   redemption:'短债兑付',confirmedOn:'核对日期',cashIncluded:'已含在余额',creditedUsd:'补记现金',
   faceValueUsd:'面值',costUsd:'成本',yieldPct:'年收益率 %',tag:'标签',title:'内容',description:'说明',
-  sourceType:'来源',grossUsd:'税前',withholdingUsd:'预扣',netUsd:'税后',from:'转出',to:'转入',fxCnyAtTx:'汇率',
+  historical:'历史入金补录',sourceType:'来源',grossUsd:'税前',withholdingUsd:'预扣',netUsd:'税后',from:'转出',to:'转入',fxCnyAtTx:'汇率',
   forwardEpsConsensus:'远期 EPS',epsDate:'估值日期',origin:'来源',lastCheckedQuarter:'上次复核季度',
   noFraudRestatement:'财报复核',dcGrowthAndMarginHealthy:'增长与利润率',nextWatchEvent:'下次关注事项'
 };
@@ -2442,7 +2496,7 @@ function renderImportTab(summary) {
   const gistStatusCls = ui.gistSync.tone === 'gain' ? 'gain' : (ui.gistSync.tone === 'loss' ? 'loss' : 'muted');
 
   return `
-    ${entryForm()}
+    ${entryForm(summary)}
     ${reservePanel()}
     ${fundingPanel(summary)}
     ${billSchedule(summary,true)}
@@ -2656,14 +2710,26 @@ function bindImportEvents() {
   for (const id of ['meAmount','meQty','mePrice','meFx','face','cashAmount']) if (get(id)) get(id).inputMode='decimal';
   get('meSymbol').autocapitalize='characters';
   get('meSymbol').spellcheck=false;
+  let wasHistorical=false;
   get('meKind').onchange = () => {
-    const kind=value('meKind');
+    const kind=value('meKind'),historical=kind==='pastDeposit';
+    if (historical!==wasHistorical) {
+      get('meFx').value=historical?'':ui.fxInfo.rate.toFixed(4);
+      get('meFx').previousElementSibling.textContent=historical?'入金日汇率（人民币 / 美元，必填）':'交易日汇率，默认当前汇率';
+      get('meAmount').previousElementSibling.textContent=historical?'原始外部入金金额 (USD)':'金额 (USD)，交易可按股数推算';
+      get('meAmount').value='';
+      get('meDate').value=historical?'':getTodayStr();
+      get('meDate').max=getTodayStr();
+      get('btnSubmitManual').textContent=historical?'核对并补录':'保存记录';
+      get('flowReview').open=historical;
+      wasHistorical=historical;
+    }
     if (kind==='sell' && value('meSymbol')===appState.settings.coreSymbol) get('meSymbol').value='';
     if (kind==='buy' && !value('meSymbol')) get('meSymbol').value=appState.settings.coreSymbol || '';
-    get('accountPicker').classList.toggle('hidden',!['deposit','withdrawal'].includes(kind));
+    get('accountPicker').classList.toggle('hidden',!['deposit','pastDeposit','withdrawal'].includes(kind));
     get('meTradeFields').classList.toggle('hidden',!['buy','sell'].includes(kind));
     get('bondFields').classList.toggle('hidden',kind!=='tbill');
-    get('manualHint').textContent = ['deposit','withdrawal'].includes(kind) ? '计入净投入与现金余额' : '交易不计入净投入';
+    get('manualHint').textContent = historical?'仅补漏记的外部入金，现金和持仓不变。请先核对下方流水，勿用买入成本或浮亏倒推。':['deposit','withdrawal'].includes(kind) ? '计入净投入与现金余额' : '交易不计入净投入';
   };
 
   const chkLiveQuotes = document.getElementById('chkLiveHoldingsQuotes');
@@ -2845,7 +2911,7 @@ function recordHistoryPoint(state=appState) {
 function timeline() {
   return [
     ...appState.transactions.map(t=>({date:t.date, title:t.symbol + (/sell/i.test(t.action)?' 卖出':' 买入'),amount:Math.abs(t.amount ?? t.quantity*t.price),tag:t.tag})),
-    ...appState.capitalFlows.map(t=>({date:t.date,title:t.type==='withdrawal'?'出金':'入金',amount:t.amountUsd,tag:t.tag})),
+    ...appState.capitalFlows.map(t=>({date:t.date,title:t.type==='withdrawal'?'出金':t.historical?'补录历史入金':'入金',amount:t.amountUsd,tag:t.tag})),
     ...appState.dividends.map(t=>({date:t.date,title:t.symbol+' 税后收入',amount:t.netUsd})),
     ...appState.tbills.filter(t=>t.redemption).map(t=>({date:t.redemption.confirmedOn,title:'已核对兑付 · '+t.cusip,amount:t.redemption.creditedUsd || t.faceValueUsd})),
     ...appState.tbills.map(t=>({date:t.purchaseDate,title:'短债认购',amount:t.costUsd})),
@@ -3930,7 +3996,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261216-device',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261216-flows',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
