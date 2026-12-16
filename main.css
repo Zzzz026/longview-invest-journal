@@ -1080,3 +1080,8 @@ details.card > summary {font-size:15px}
 .trust-device {border-top:1px solid var(--accent-border);margin:12px 0;padding-top:12px}
 .trust-device .actions {margin:10px 0}
 .trust-device small {display:block;margin:6px 0}
+
+#flowReview .split,#tradeReview .split,#cashReview .split {flex-wrap:wrap;gap:6px 10px}
+.record-actions {display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;margin-left:auto}
+#flowReview .line strong,#tradeReview .line strong,#cashReview .line strong {max-width:none}
+.fx-assist {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:4px}

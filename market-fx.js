@@ -1,5 +1,5 @@
 /* 行情、交易所延迟标签及日汇率缓存。 */
-import { deriveHoldings } from './finance.js?v=20261216-flows';
+import { deriveHoldings } from './finance.js?v=20261216-reconcile';
 
 const FX_CACHE_KEY = 'longview_fx_cache_v1';
 const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
@@ -64,6 +64,33 @@ export async function fetchDailyUsdCny(fallbackRate = 7.20, forceRefresh = false
   return cached
     ? { ...cached, asOf: cached.fullDate, source: '缓存汇率' }
     : { rate: fallbackRate, asOf: fallbackDate || '', source: '本地基准快照' };
+}
+
+export async function fetchHistoricalUsdCny(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) {
+    throw new Error('请先选择有效日期');
+  }
+  const endpoints = [
+    `https://api.frankfurter.dev/v1/${dateStr}?base=USD&symbols=CNY`,
+    `https://api.frankfurter.app/${dateStr}?from=USD&to=CNY`
+  ];
+  for (const url of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) continue;
+      const data = await response.json();
+      const rate = Number(data?.rates?.CNY);
+      if (!Number.isFinite(rate) || rate <= 1 || !/^\d{4}-\d{2}-\d{2}$/.test(data.date || '')) continue;
+      return { rate, asOf: data.date, source: 'Frankfurter ECB' };
+    } catch (_) {
+      // Try fallback endpoint.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('未能获取该日公开参考汇率，可手动填写');
 }
 
 function describeDelay(items) {
@@ -323,7 +350,7 @@ export function applyLiveMarketToState(appState, liveData) {
 if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
   const scope = self.registration.scope;
   const prefix = 'longview-shell-' + new URL(scope).pathname + '@';
-  const bucket = prefix + '20261216-flows';
+  const bucket = prefix + '20261216-reconcile';
   const files = ['index.html','tokens.css','main.css','app.js','portfolio.json','market-fx.js',
     'finance.js','charts.js','csv-parser.js','cloud-sync.js','schwab_positions_sample.csv','schwab_transactions_sample.csv'];
   const allow = new Set(files.map(name=>new URL(name,scope).href));
