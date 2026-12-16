@@ -1,5 +1,5 @@
 /* ==========================================================================
-   长线手记 · 主应用控制器 (scripts/app.js)
+   Aster · 主应用控制器 (scripts/app.js)
    融合《自用投资平台 · 设计规范 v1》与五色红绿灯 / 卫星个股护栏 / 双池美债策略
    ========================================================================== */
 
@@ -16,8 +16,8 @@ import {
   confirmedRound,
   validAccumulation,
   snapshotDrawdown
-} from './finance.js?v=20261216-reconcile';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261216-reconcile';
+} from './finance.js?v=20261216-aster';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261216-aster';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -27,7 +27,7 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261216-reconcile';
+} from './market-fx.js?v=20261216-aster';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -35,7 +35,7 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261216-reconcile';
+} from './cloud-sync.js?v=20261216-aster';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
@@ -156,7 +156,7 @@ function prepareBackup(json) {
   if (!isRecord(backup) || typeof backup.schemaVersion !== 'string' || !isRecord(backup.settings)
       || !isRecord(backup.market) || !isRecord(backup.market.quotes)
       || !listKeys.every(key => Array.isArray(backup[key]) && backup[key].every(isRecord))) {
-    throw new Error('文件格式不符，请选择长线手记导出的账本 JSON。');
+    throw new Error('文件格式不符，请选择Aster导出的账本 JSON。');
   }
   const next = {
     ...structuredClone(baseServerState), ...backup,
@@ -738,7 +738,7 @@ function notifyLight(message) {
   get('indexMessage').textContent = message;
   if (enabledDesktop() && !get('workspace').hidden) {
     try {
-      new Notification('长线手记 · 标普 500', { body:message, tag:'longview-index' });
+      new Notification('Aster · 标普 500', { body:message, tag:'longview-index' });
     } catch (_) {
       watch.desktop = false;
       watch.hint = '此浏览器不支持桌面通知，已保留站内提醒。';
@@ -1810,6 +1810,95 @@ function backfillDeposit(common,amount) {
   navigate('overview');
 }
 
+// 多笔校对先预览，整批写入一次，避免中间状态触发跨端同步。
+function bindBatchReview() {
+  const input=get('editBatch'),output=get('editResult'),commit=get('editCommit');
+  let pending=null;
+  function reset() {pending=null;commit.hidden=true;output.textContent='';}
+  input.oninput=reset;
+  get('editPreview').onclick=()=>{
+    reset();
+    const next=structuredClone(appState),lines=[],seen=new Set();
+    const usd=n=>formatMoney(n,'USD');
+    const cents=n=>Math.round(Number(n)*100);
+    const check=(ok,msg='请按格式核对日期、金额和汇率')=>{if(!ok)throw new Error(msg);};
+    function date(d) {
+      check(/^\d{4}-\d{2}-\d{2}$/.test(d) && d<=getTodayStr() && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10)===d);
+      return d;
+    }
+    function number(v,decimal=false) {
+      check(/^\d+(\.\d+)?$/.test(v) && +v>0 && Number.isSafeInteger(cents(v)) &&
+        (!decimal || !v.includes('.') || v.split('.')[1].length<=2));
+      return +v;
+    }
+    function one(rows) {
+      check(rows.length===1 && !seen.has(rows[0]),'原始记录不存在、重复或已更正，请核对流水');
+      seen.add(rows[0]);
+      return rows[0];
+    }
+    try {
+      const records=input.value.trim().split(/[;；\n]+/).filter(x=>x.trim());
+      check(records.length && records.length<=12);
+      for(const rec of records) {
+        const [op,a,b,c,d,e,...rest]=rec.trim().split(/\s+/);
+        check(!rest.length);
+        if(op==='补入') {
+          check(!e && validAccountName(d));
+          const f={id:'manual-'+crypto.randomUUID(),date:date(a),type:'deposit',amountUsd:number(b,true),fxCnyAtTx:number(c),account:d,historical:true};
+          check(!next.capitalFlows.some(x=>x.type==='deposit' && x.date===a && cents(x.amountUsd)===cents(b)),'已有同日同金额入金');
+          seen.add(f);
+          next.capitalFlows.push(f);
+          lines.push(a+' 补录 '+d+' 入金 '+usd(+b)+'，汇率 '+c+'，不加现金');
+        } else if(op==='入金') {
+          check(!d && number(b,true)!==number(c,true));
+          date(a);
+          const f=one(next.capitalFlows.filter(x=>x.type==='deposit' && x.date===a && cents(x.amountUsd)===cents(b)));
+          check(!next.capitalFlows.some(x=>x.type==='deposit' && x.date===a && cents(x.amountUsd)===cents(c)),'更正后与其他入金重复');
+          f.amountUsd=+c;
+          delete f.rawSig;
+          lines.push(a+' '+accountLabel(f.account)+'入金 '+usd(+b)+' → '+usd(+c));
+        } else if(op==='买入') {
+          check(validSymbol(a) && date(d)!==date(e));
+          const qty=number(b),price=number(c);
+          const t=one(next.transactions.filter(x=>x.symbol===a && /^buy$/i.test(x.action) && Number(x.quantity)===qty && Number(x.price)===price && x.date===d));
+          check(!t.reserveAllocation && !next.transactions.some(x=>x.symbol===a && x.date===e),'目标日已有成交或关联了加仓档位');
+          t.date=e;
+          delete t.rawSig;
+          lines.push(a+' 买入 '+b+' × '+c+'，'+d+' → '+e);
+        } else if(op==='余款') {
+          check(!b && !seen.has('cash'));
+          seen.add('cash');
+          const rows=next.cashBalances.filter(x=>x.account==='Schwab' && x.status==='settled');
+          const from=rows.reduce((n,x)=>n+Number(x.amountUsd),0);
+          const to=a==='0'?0:number(a,true);
+          check(rows.length<=1 && from>=0,'请在现金明细中分别核对多笔余额');
+          if(rows.length)rows[0].amountUsd=to;
+          else if(to)next.cashBalances.push({id:'cash-'+crypto.randomUUID(),status:'settled',account:'Schwab',amountUsd:to,label:'现金校准'});
+          lines.push('券商已结算现金 '+usd(from)+' → '+usd(to));
+        } else check(false,'无法识别该行类型');
+      }
+      check(validTradeSequence(next.transactions) && recomputeSnapshotsInvested(next),'请核对持仓时间顺序与资金流水');
+      const s=computePortfolioSummary(next,ui.fxInfo.rate,getTodayStr());
+      lines.push('更正后净投入 '+usd(s.investedUsd)+'，现金合计 '+usd(s.totalCashUsd)+'，总资产 '+usd(s.totalValueUsd));
+      pending={next,raw:input.value,version:storedVersion,before:JSON.stringify(appState)};
+      output.textContent=lines.join('\n');
+      commit.hidden=false;
+    } catch(err) {output.textContent='校对失败。'+(err instanceof TypeError?'请检查输入格式':err.message);}
+  };
+  commit.onclick=()=>{
+    const draft=pending;
+    reset();
+    if (!draft || blocked || ui.gistSync.busy || session?.running || draft.raw!==input.value ||
+        draft.version!==storedVersion || JSON.stringify(appState)!==draft.before)
+      return output.textContent='账本已变化或同步中，请重新预览。';
+    try {storeLedger(draft.next);} catch (_) {output.textContent='保存失败，请核对本机存储。';return;}
+    rememberEntry();
+    appState=draft.next;
+    ui.csvPreview=null;
+    navigate('overview');
+  };
+}
+
 function entryForm(summary) {
   return `<section class="card">
     ${heading('记一笔',nav('income','股息与利息 →'))}
@@ -1839,6 +1928,15 @@ function entryForm(summary) {
     ${flowReview(summary)}
     ${tradeReview()}
     ${cashReview(summary)}
+    <details id="flowEditor"><summary>批量核对与更正</summary>
+      <small>每行一项，空格分隔，日期填 YYYY-MM-DD，金额用美元。请先备份，预览无误后整批保存。</small>
+      <ul><li>补入 日期 金额 汇率 账户简称</li><li>入金 日期 原金额 新金额</li><li>买入 代码 股数 单价 原日期 新日期</li><li>余款 券商已结算现金余额</li></ul>
+      <small>补入及更正入金仅影响本金。买入只改日期，保留原交易汇率。余款只校准券商现金。不执行交易。</small>
+      <label><span class="field-label">更正内容</span><textarea rows="5" class="input-field" id="editBatch" autocomplete="off" spellcheck="false"></textarea></label>
+      <button type="button" id="editPreview" class="btn-outline">预览更正</button>
+      <p id="editResult" role="status"></p>
+      <button type="button" id="editCommit" class="btn-primary" hidden>确认保存更正</button>
+    </details>
   </section>`;
 }
 
@@ -2706,6 +2804,7 @@ function renderImportTab(summary) {
 }
 
 function bindImportEvents() {
+  bindBatchReview();
   const dropzone = document.getElementById('csvDropzone');
   const fileInput = document.getElementById('csvFileInput');
 
@@ -4371,7 +4470,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261216-reconcile',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261216-aster',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);

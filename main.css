@@ -1085,3 +1085,9 @@ details.card > summary {font-size:15px}
 .record-actions {display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;margin-left:auto}
 #flowReview .line strong,#tradeReview .line strong,#cashReview .line strong {max-width:none}
 .fx-assist {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:4px}
+
+.brand-wrap .brand-title {font-size:21px;font-weight:600;letter-spacing:-.035em}
+#flowEditor {margin-top:14px;overflow-wrap:anywhere}
+#flowEditor ul {font-size:13px;padding-left:18px}
+#editBatch {height:auto;width:100%;margin:6px 0 12px}
+#editResult {white-space:pre-line;font-variant-numeric:tabular-nums}
