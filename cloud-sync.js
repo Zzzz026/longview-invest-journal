@@ -1,6 +1,6 @@
 /* ==========================================================================
    长线手记 · 私有 GitHub Gist 端到端加密跨设备同步 (cloud-sync.js)
-   - 浏览器仅记住 Gist ID 和同步时间；Token 与口令仅在当前页面使用
+   - 浏览器仅记住 Gist ID 和同步时间；可信设备可另存本机加密凭证
    - 上传前使用浏览器原生 Web Crypto (PBKDF2-SHA256 + AES-256-GCM) 本地加密
    - 强制创建私有 Gist (public: false)，文件名固定为 longview-ledger.enc.json
    ========================================================================== */
@@ -247,4 +247,75 @@ export async function pullLedgerFromGist({ token, gistId, passphrase, signal }) 
     plainJson,
     updatedAt: data.updated_at || new Date().toISOString()
   };
+}
+
+// 可信设备单独授权。持久化的 CryptoKey 不能导出，但同源脚本仍可使用它。
+const vaultScope=new URL('./',import.meta.url).pathname;
+export const TRUST_MARKER='longview_trust_v1:'+vaultScope;
+export function trustId() {
+  try {return localStorage.getItem(TRUST_MARKER) || '';} catch (_) {return '';}
+}
+
+function deviceRecord(id,mode,record) {
+  return new Promise((resolve,reject)=>{
+    const request=indexedDB.open('longview_device_v1:'+vaultScope,1);
+    let stopped=false;
+    const fail=()=>{stopped=true;reject(new Error('设备存储不可用'));};
+    request.onblocked=request.onerror=fail;
+    request.onupgradeneeded=()=>request.result.createObjectStore('device');
+    request.onsuccess=()=>{
+      const db=request.result;
+      try {
+        if (stopped) return;
+        const tx=db.transaction('device',mode==='read'?'readonly':'readwrite');
+        const store=tx.objectStore('device');
+        const op=mode==='read'?store.get(id):mode==='remove'?store.delete(id):store.add(record,id);
+        tx.oncomplete=()=>resolve(op.result);
+        tx.onabort=fail;
+      } catch (_) {fail();} finally {db.close();}
+    };
+  });
+}
+
+function params(id,gistId,iv) {
+  const additionalData=new TextEncoder().encode(JSON.stringify([location.origin,vaultScope,id,gistId]));
+  return {name:'AES-GCM',iv,additionalData};
+}
+
+export async function recallDevice(id,gistId) {
+  const {key,iv,box}=await deviceRecord(id,'read');
+  if (key.extractable!==false || key.algorithm.name!=='AES-GCM' || key.algorithm.length!==256) throw new Error();
+  const bytes=await crypto.subtle.decrypt(params(id,gistId,iv),key,box);
+  try {
+    const [token,passphrase]=JSON.parse(new TextDecoder().decode(bytes));
+    if (typeof token!=='string' || !token || typeof passphrase!=='string' || passphrase.length<12) throw new Error();
+    return {token,passphrase,gistId};
+  } finally {new Uint8Array(bytes).fill(0);}
+}
+
+export async function rememberDevice({token,passphrase,gistId},valid) {
+  const id=crypto.randomUUID();
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const bytes=new TextEncoder().encode(JSON.stringify([token,passphrase]));
+  let box;
+  try {box=await crypto.subtle.encrypt(params(id,gistId,iv),key,bytes);}
+  finally {bytes.fill(0);}
+  if (!valid() || trustId()) throw new Error();
+  await deviceRecord(id,'save',{key,iv,box});
+  try {
+    const check=await recallDevice(id,gistId);
+    if (!valid() || trustId() || token!==check.token || passphrase!==check.passphrase) throw new Error();
+    localStorage.setItem(TRUST_MARKER,id);
+    return id;
+  } catch (error) {
+    await deviceRecord(id,'remove');
+    throw error;
+  }
+}
+
+export async function forgetDevice(id) {
+  if (!id) return;
+  if (trustId()===id) localStorage.removeItem(TRUST_MARKER);
+  await deviceRecord(id,'remove');
 }

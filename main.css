@@ -1076,3 +1076,7 @@ details.card > summary {font-size:15px}
   .macro-row>:nth-child(n+3),.macro-cols {font-size:12px}
   #refreshMacro {min-height:44px}
 }
+
+.trust-device {border-top:1px solid var(--accent-border);margin:12px 0;padding-top:12px}
+.trust-device .actions {margin:10px 0}
+.trust-device small {display:block;margin:6px 0}

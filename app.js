@@ -16,8 +16,8 @@ import {
   confirmedRound,
   validAccumulation,
   snapshotDrawdown
-} from './finance.js?v=20261213-macro';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261213-macro';
+} from './finance.js?v=20261216-device';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261216-device';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -26,14 +26,15 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261213-macro';
+} from './market-fx.js?v=20261216-device';
 import {
+  TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
   saveGistSyncConfig,
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261213-macro';
+} from './cloud-sync.js?v=20261216-device';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
@@ -1814,26 +1815,37 @@ function revisionFor(cfg) {
     base?.rows && typeof base.rows==='object' ? base.rows : null;
 }
 
-// 自动同步只在当前页面解锁。凭证不放入 ui、账本、偏好或任何浏览器存储。
+// 默认仅本页有效。可信设备凭证单独加密，不进入账本、偏好、备份或云端。
 let session=null, autoTimer=0, draftField=null;
 function sessionStatus(text) {
   const label=get('sessionLabel');
+  if (session?.device && text) text=text.replace('本页自动同步','可信设备同步');
   label.hidden=!session && !text;
   label.textContent=text || '';
   if (session) session.message=text;
   if (get('autoStatus')) {
     get('autoStatus').textContent=text || '未解锁';
+    const trusted=!!trustId();
     get('autoStart').hidden=!!session;
+    get('autoStart').disabled=trustBusy || ui.gistSync.busy || blocked;
+    get('trustEnable').hidden=trusted || !session?.verified || !!session.conflict || !window.isSecureContext || window.top!==window.self;
+    get('trustEnable').disabled=trustBusy || !!session?.running;
+    get('trustForget').hidden=!trusted;
+    get('trustResume').hidden=!trusted || !!session;
+    get('trustResume').disabled=trustBusy || blocked || ui.gistSync.busy;
+    get('trustHint').textContent=trusted?'已启用。暂停或遮挡仅停止本页，下次打开会恢复。要永久停止，请解除信任。':'默认只在本页使用凭证。开启本页自动同步并成功核对后，可选择信任此设备。仅在私人设备上启用。';
+    get('autoLock').textContent=trusted?'暂停本页同步':'锁定并停止';
     get('autoLock').hidden=!session;
     get('autoNow').hidden=!session;
     get('autoNow').disabled=!!session?.running;
     get('autoNow').textContent=session?.conflict?'核对差异':'立即核对';
     for (const id of ['btnPullGist','btnPushGist','btnSaveGistCfg','btnClearGistCfg','gistIdInput','gistPassphraseInput','gistTokenInput'])
-      get(id).disabled=!!session || ui.gistSync.busy;
+      get(id).disabled=!!session || ui.gistSync.busy || trustBusy;
   }
 }
 
 function lockSession(message='') {
+  trustEpoch++;
   clearTimeout(autoTimer);
   const old=session;
   session=null;
@@ -1891,6 +1903,7 @@ function keepRecentQuotes(next,prior) {
 // 每次均先读取并解密 Secret Gist。仅单端变化且基准可信时自动更新。
 async function syncSession(review=false) {
   const job=session;
+  if (job?.device && job.device!==trustId()) return lockSession('本机信任已解除');
   if (!job || job.running || blocked || document.hidden || ui.gistSync.busy || (job.conflict && !review)) return;
   if (!navigator.onLine) return sessionStatus('离线 · 联网后再核对');
   if (liveSyncInFlight || watch.loading) {
@@ -1902,7 +1915,7 @@ async function syncSession(review=false) {
     cfg.signal=AbortSignal.any([cfg.signal,AbortSignal.timeout(45000)]);
   const current=appState,before=storedVersion,initial=JSON.stringify(current);
   const saved=JSON.stringify(loadGistSyncConfig());
-  const valid=()=>job===session && !blocked && !document.hidden && !ui.gistSync.busy &&
+  const valid=()=>job===session && (!job.device || job.device===trustId()) && !blocked && !document.hidden && !ui.gistSync.busy &&
     current===appState && JSON.stringify(current)===initial && before===storedVersion && localStorage.getItem(STORAGE_STATE_KEY)===before &&
     saved===JSON.stringify(loadGistSyncConfig());
   const guard=()=>{
@@ -1921,7 +1934,7 @@ async function syncSession(review=false) {
       const result=await reconcile(cfg);
       if (session!==job) return;
       job.conflict=result.includes('取消');
-      if (!job.conflict) renderApp();
+      if (!job.conflict) {job.verified=true;renderApp();}
       return sessionStatus(job.conflict?'已暂停 · 等待核对差异':'已核对 · 本页自动同步中');
     }
     const remote=await pullLedgerFromGist(cfg);
@@ -1971,6 +1984,7 @@ async function syncSession(review=false) {
         updatePending();
       }
     }
+    job.verified=true;
     job.failures=0;
     sessionStatus('本页自动同步 · '+({push:'已上传',pull:'已接收',same:'已核对'})[choice]+' '+new Date().toLocaleTimeString('zh-CN',{hour12:false}));
   } catch (error) {
@@ -1986,11 +2000,74 @@ async function syncSession(review=false) {
       job.conflict=true;
       sessionStatus('自动同步暂停 · 云端版本已变，请核对差异');
     } else {
-      lockSession('自动同步已锁定 · 请核对凭证、云端文件和本机存储');
+      if (job.device && job.device===trustId() && /Token 无效|解密失败|公开列表项/.test(error.message))
+        revokeTrust('自动同步已锁定 · 已解除信任，请核对凭证和云端备份');
+      else lockSession('自动同步已锁定 · 请核对凭证、云端文件和本机存储');
     }
   } finally {
     job.running=false;
     if (job===session) sessionStatus(job.message);
+  }
+}
+
+let trustBusy=false, trustEpoch=0;
+function canResume() {
+  return !blocked && !session && !ui.gistSync.busy && !get('workspace').hidden &&
+    !!storedVersion && window.isSecureContext && window.top===window.self;
+}
+
+function startSession(cfg,device='') {
+  session={cfg,device,abort:new AbortController(),failures:0};
+  for (const id of ['gistTokenInput','gistPassphraseInput']) if (get(id)) get(id).value='';
+  sessionStatus('本页自动同步 · 待核对');
+  queueSession(0);
+}
+
+async function restoreTrust() {
+  const id=trustId(),epoch=trustEpoch;
+  if (!id || !canResume() || trustBusy) return;
+  const {gistId}=loadGistSyncConfig();
+  if (!gistId) return;
+  trustBusy=true;
+  sessionStatus('正在读取本机加密凭证');
+  try {
+    const cfg=await recallDevice(id,gistId);
+    if (epoch===trustEpoch && trustId()===id && canResume() && loadGistSyncConfig().gistId===gistId)
+      startSession(cfg,id);
+  } catch (_) {
+    if (epoch===trustEpoch) sessionStatus('无法恢复同步 · 请解除信任后重新设置');
+  } finally {
+    trustBusy=false;
+    sessionStatus(session?.message || get('sessionLabel').textContent);
+  }
+}
+
+function revokeTrust(message) {
+  const id=trustId();
+  lockSession(message);
+  if (!id) return;
+  forgetDevice(id).catch(()=>sessionStatus('清理凭证失败，请先导出账本备份，再清除本站数据'));
+  sessionStatus(message);
+}
+
+async function enableTrust() {
+  const job=session;
+  if (!job?.verified || job.conflict || job.running || trustBusy || trustId() || blocked) return;
+  if (!confirm('仅限私人设备。此浏览器会保存加密凭证及可自动解密的密钥。以后打开网站无需验证即可同步。能使用此浏览器的人或恶意同源脚本可能访问账本和凭证。确认信任此设备？')) return;
+  trustBusy=true;
+  sessionStatus('正在验证本机加密存储');
+  try {
+    const valid=()=>session===job && !blocked && !job.conflict && !job.running &&
+      !get('workspace').hidden && loadGistSyncConfig().gistId===job.cfg.gistId;
+    const id=await rememberDevice(job.cfg,valid);
+    if (session!==job) {await forgetDevice(id);return;}
+    job.device=id;
+    sessionStatus('已信任此设备 · 重新打开自动同步');
+  } catch (_) {
+    if (session===job) sessionStatus('无法保存设备凭证 · 本页仍可同步');
+  } finally {
+    trustBusy=false;
+    sessionStatus(session?.message || get('sessionLabel').textContent);
   }
 }
 
@@ -2002,12 +2079,15 @@ function bindSession(readForm) {
     if (!cfg.gistId || cfg.gistId!==loadGistSyncConfig().gistId)
       return alert('请先核对并绑定已有的加密备份，首次使用可先新建备份。');
     if (!cfg.token || cfg.passphrase.length<12) return alert('请填写 Token 和至少 12 个字符的加密口令。');
-    session={cfg,abort:new AbortController(),failures:0};
-    get('gistTokenInput').value=get('gistPassphraseInput').value='';
-    sessionStatus('本页自动同步 · 待核对');
-    queueSession(0);
+    startSession(cfg);
   };
-  get('autoLock').onclick=()=>lockSession('自动同步已锁定');
+  get('trustEnable').onclick=enableTrust;
+  get('trustResume').onclick=restoreTrust;
+  get('trustForget').onclick=()=>{
+    if (confirm('解除此浏览器的信任并删除加密凭证？本机账本与云端备份会保留。'))
+      revokeTrust('已解除本机信任 · 自动同步已停止');
+  };
+  get('autoLock').onclick=()=>lockSession(trustId()?'本页已暂停 · 重新打开会恢复同步':'自动同步已锁定');
   get('autoNow').onclick=()=>syncSession(!!session?.conflict);
 }
 
@@ -2284,6 +2364,7 @@ async function reconcile(cfg) {
   guard();
   next._localRevision={stamp,rows};
   storeLedger(next);
+  if (trustId() && cfg.gistId!==loadGistSyncConfig().gistId) revokeTrust('更换备份后需重新信任');
   saveGistSyncConfig({gistId:cfg.gistId,lastSyncedAt:stamp});
   appState=next;
   lastEntry=null;
@@ -2421,7 +2502,7 @@ function renderImportTab(summary) {
       <div class="card-header" style="flex-wrap:wrap;">
         <div>
           <h2 class="card-title">跨设备加密云同步（GitHub Secret Gist）</h2>
-          <span class="card-subtitle">手动核对或在本页解锁自动同步。拿到链接的人可以看到密文。同步配置只保存 Gist ID 和同步时间。</span>
+          <span class="card-subtitle">支持临时同步和可信设备免验证同步。请保管好原始口令，设备凭证不会随备份迁移。</span>
         </div>
         <span class="num card-subtitle">${Number.isFinite(Date.parse(gistCfg.lastSyncedAt))?'云端版本时间 · 本地时区 '+esc(new Date(gistCfg.lastSyncedAt).toLocaleString('zh-CN',{hour12:false})):'尚未云端同步'}</span>
       </div>
@@ -2454,11 +2535,21 @@ function renderImportTab(summary) {
       </div>
       <section class="session-panel">
         <div class="split"><strong>本页自动同步</strong><small id="autoStatus" role="status">未解锁</small></div>
-        <small>先绑定并核对现有备份。输入上方凭证后，两端各解锁一次。仅一端有改动时自动上传或接收。两端改动不一致、删除独立记录或没有共同基准且内容不同时，先暂停核对。请避免同时写入。</small>
+        <small>电脑与手机分别设置。仅一端有改动时自动上传或接收。两端改动不一致、删除独立记录或没有共同基准且内容不同时，先暂停核对。请避免同时写入。</small>
         <div class="actions"><button type="button" class="btn-primary" id="autoStart">开启本页自动同步</button>
           <button type="button" class="btn-outline" id="autoNow" hidden>立即核对</button>
           <button type="button" class="btn-link" id="autoLock" hidden>锁定并停止</button></div>
-        <small>凭证只留在此页内存。刷新、关闭、离开网页或遮挡时锁定。离线可记账。回到前台或恢复联网后核对，页面可见时每两分钟复查。请等显示「已上传」再关页。</small>
+        <div class="trust-device">
+          <strong>可信设备 · 打开即同步</strong>
+          <small id="trustHint"></small>
+          <div class="actions">
+            <button type="button" class="btn-primary" id="trustEnable" hidden>信任此设备</button>
+            <button type="button" class="btn-outline" id="trustResume" hidden>恢复自动同步</button>
+            <button type="button" class="btn-link" id="trustForget" hidden>解除信任并删除凭证</button>
+          </div>
+          <small>信任后，浏览器会保存加密凭证及不可导出的密钥。设备使用者和同源脚本可能访问凭证。清除网站数据前请先备份账本。</small>
+        </div>
+        <small>离线可记账。回到前台或恢复联网后核对，页面可见时每两分钟复查。请等显示「已上传」再关页。</small>
       </section>
       <div class="sync-status-line ${gistStatusCls}" id="gistSyncStatus" role="status">${escapeHtml(ui.gistSync.status)}</div>
     </section>
@@ -2600,7 +2691,11 @@ function bindImportEvents() {
   document.getElementById('btnSaveGistCfg')?.addEventListener('click', () => {
     const cfg = readGistForm();
     if (!/^[a-f0-9]{20,64}$/i.test(cfg.gistId)) return alert('请输入有效的 Gist ID');
-    if (cfg.gistId !== loadGistSyncConfig().gistId) { delete appState._localRevision; if (!saveState()) return; }
+    if (cfg.gistId !== loadGistSyncConfig().gistId) {
+      if (trustId()) revokeTrust('更换备份后需重新信任');
+      delete appState._localRevision;
+      if (!saveState()) return;
+    }
     saveGistSyncConfig(cfg);
     ui.gistSync = { busy: false, status: '已在当前浏览器保存 Gist ID。', tone: 'gain' };
     renderApp();
@@ -2608,6 +2703,7 @@ function bindImportEvents() {
 
   document.getElementById('btnClearGistCfg')?.addEventListener('click', () => {
     if (!window.confirm('确定清除本机保存的 Gist ID 和同步时间？云端备份会保留。')) return;
+    revokeTrust('');
     clearGistSyncConfig();
     delete appState._localRevision;
     saveState();
@@ -2619,6 +2715,7 @@ function bindImportEvents() {
     const cfg = readGistForm();
     if (cfg.gistId) { get('btnPullGist').click(); return; }
     if (!window.confirm('创建新的 GitHub Secret Gist 并上传加密账本？持有链接的人可以取得密文。')) return;
+    if (trustId()) revokeTrust('新建备份后需重新信任');
     ui.gistSync = { busy: true, status: '正在本地加密并上传至 Secret Gist…', tone: 'muted' };
     renderApp();
     try {
@@ -2672,7 +2769,7 @@ function bindImportEvents() {
       if (!backupPrompt(next)) {
         return;
       }
-      if (session) lockSession('导入备份后请重新核对');
+      revokeTrust('导入备份后请重新核对');
       storeLedger(next);
       lastEntry = null;
       watch.live = false;
@@ -2703,7 +2800,7 @@ function bindImportEvents() {
       lastEntry = null;
       ui.csvPreview = null;
       ui.csvError = null;
-      if (session) lockSession('本页自动同步已停止');
+      revokeTrust('本页自动同步已停止');
       clearWatch();
       localStorage.removeItem('longview_live_quotes_v1');
       appState = structuredClone(baseServerState);
@@ -3833,7 +3930,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261213-macro',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261216-device',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
@@ -3848,6 +3945,14 @@ async function bootstrap() {
   loadWatch();
   await loadInitialState();
   window.addEventListener('pagehide',()=>lockSession());
+  window.addEventListener('pageshow',event=>{
+    if (!event.persisted || !trustId()) return;
+    if (localStorage.getItem(STORAGE_STATE_KEY)!==storedVersion) {
+      blocked=true;
+      return lockSession('其他页面已更新账本，请刷新后核对');
+    }
+    restoreTrust();
+  });
   window.addEventListener('online',()=>{queueSession(700);refreshMacro(true);});
   window.addEventListener('focus',()=>queueSession(900));
   document.addEventListener('input',e=>{
@@ -3859,6 +3964,7 @@ async function bootstrap() {
   });
   setInterval(()=>queueSession(400),120000);
   window.addEventListener('storage',e=>{
+    if ((e.key===TRUST_MARKER || e.key===null) && (session || trustBusy)) lockSession('设备信任已变化，请重新核对');
     if (session && e.key==='longview_gist_sync_v1') lockSession('其他页面修改了同步配置，请重新解锁');
     if ((e.key!==STORAGE_STATE_KEY && e.key!==null) || e.storageArea!==localStorage) return;
     if (localStorage.getItem(STORAGE_STATE_KEY)===storedVersion) return;
@@ -3961,6 +4067,7 @@ async function bootstrap() {
     liveBtn.addEventListener('click', () => runLiveSync(true));
   }
 
+  restoreTrust();
   // 首次打开：并行拉取实时美股行情 + 当日汇率
   await runLiveSync(false);
 
