@@ -387,9 +387,15 @@ export function readPlan(text) {
   const [deep] = pct(cells('紫灯')[2] || '');
   const [warm,hot]=[...(cells('黄灯')[2] || '').matchAll(/(\d+(?:\.\d+)?)\s*[x×]/gi)].map(m=>Number(m[1]));
   if (dip>0 && dip<deep && deep===end && deep<=100 && warm>0 && hot>warm) result.rules={dip,deep,warm,hot};
-  const range = (blue[3] || '').match(/(\d+(?:\.\d+)?)\s*[x×]\s*[-~–—至]\s*(\d+(?:\.\d+)?)\s*[x×]/i);
+  const blueText = blue[3] || '';
+  const range = blueText.match(/(\d+(?:\.\d+)?)\s*[x×倍]\s*[-~–—至]\s*(\d+(?:\.\d+)?)\s*[x×倍]/i);
   if (range && +range[1]>=1 && +range[1]<=+range[2] && +range[2]<=5) {
     result.blueMin=+range[1]; result.blueMax=+range[2];
+  } else {
+    const mults = [...blueText.matchAll(/(\d+(?:\.\d+)?)\s*[x×倍]/gi)].map(m=>Number(m[1])).filter(n=>n>=1 && n<=5);
+    if (mults.length>=2) {
+      result.blueMin=Math.min(...mults); result.blueMax=Math.max(...mults);
+    }
   }
   return result;
 }

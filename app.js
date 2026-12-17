@@ -16,8 +16,8 @@ import {
   confirmedRound,
   validAccumulation,
   snapshotDrawdown
-} from './finance.js?v=20261216-aster';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261216-aster';
+} from './finance.js?v=20261217-strategy';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261217-strategy';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -27,7 +27,7 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261216-aster';
+} from './market-fx.js?v=20261217-strategy';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -35,7 +35,7 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261216-aster';
+} from './cloud-sync.js?v=20261217-strategy';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
@@ -418,20 +418,25 @@ function savePlanEdit(patch) {
   navigate('overview');
 }
 
+const defTarget = () => {
+  const n = Number(appState?.settings?.targets?.cash);
+  return Number.isFinite(n) && n > 0 && n <= 50 ? n : 10;
+};
+
 function phaseSetup() {
-  const s=appState.settings;
+  const s=appState.settings, dt=defTarget();
   showModal(`<div class="trial" id="phaseSetup">
     ${heading('起步与积累','<small>可随时切回原策略</small>')}
-    <p>先留生活资金。每月用已到账的结余规划，基础定投可按到手收入的 40% 试算，结余不足就下调。</p>
-    <div class="split line">防守目标<strong>15% · 长留 3%</strong></div>
+    <p>先留生活资金。每月用已到账的结余规划；超出基础额的实际结余与年度奖金优先补满防守目标，余下全部投入核心。</p>
+    <div class="split line">防守目标<strong>${dt}% · 长留 3%</strong></div>
     <div class="split line">卫星上限<strong>10% · 不自动补仓</strong></div>
-    <div class="split line">绿灯 / 黄灯 / 红灯<strong>基础额的 100% / 75% / 50%</strong></div>
-    <p>防守优先留现金，短债预算按 6% 估算。达到门槛后再考虑一批或两批。每季度复核配置，不自动切换比例。</p>
+    <div class="split line">绿灯 / 黄灯 / 红灯<strong>基础额的 100% / 50% / 0%</strong></div>
+    <p>防守优先留现金或过渡短债 ETF，达到短债门槛后再考虑一批或两批。每季度复核配置，不自动切换比例。</p>
     ${field('phaseMin','单笔短债最低面值（美元，可留空）',s.billMinimumUsd || '','number','min="0" inputmode="decimal"')}
     <details><summary>回撤与加仓规则</summary>
       <p>首次收盘回撤达到 10% 时，核对并锁定高点和已有储备。仅定投日按前收盘回撤 10% / 15% 加到 1.5 / 2 倍，额外部分累计最多占储备 30%。</p>
       <p>20% 起保持 1 倍定投，剩余储备按 20%、25%、30%、40% 四档分配 25%、20%、20%、35%。每档只触发一次。退出紫灯取消旧欠额，收复锁定高点才重置。</p>
-      <p>回撤优先。其他情况按远期 PE 判断，达到 24 倍为黄灯，超过 26 倍为红灯。红灯半额用于保持连续投入，历史样本不足以证明最优。</p>
+      <p>回撤优先。其他情况按远期 PE 判断，达到 24 倍为黄灯（基础额 50%），超过 26 倍为红灯（基础额暂停投核心、全部转入防守）。</p>
     </details>
     <small>原有目标和五色阈值保留。切换只改变计划和提醒，不下单、不改持仓。设置会随下一次手动加密同步传递。</small>
     <div class="actions"><button class="btn-primary" id="enablePhase">${s.accumulate?'保存起步设置':'启用起步模式'}</button>
@@ -452,7 +457,7 @@ function roundInfo(summary) {
   const group=round && trialRounds(appState.transactions).get(round.roundStart);
   const budget=budgetFor(cycle);
   const draw=round?100*(1-round.closeLevel/round.peak):null;
-  const option={budget,target:15,completed:cycle.completed,draw,pe:null,
+  const option={budget,target:defTarget(),completed:cycle.completed,draw,pe:null,
     start:round?.budgetUsd,blue:(group?.blue||0)/100,paid:[20,25,30,40].map(n=>(group?.['p'+n]||0)/100),
     past:Math.max(round?.priorLevel||0,round?.expiredThrough||0),
     expiredThrough:round?.expiredThrough||0,catchup:group?.merged?'closed':'wait',
@@ -540,7 +545,7 @@ function todayPlan(summary) {
     tradeCents(t)>(t.reserveAllocation?reserveTotal(t.reserveAllocation):0));
   const bills=summary.tbills.filter(t=>!t.daysLeft).length;
   const check=previewContributions(summary,s,{savings:0,minimum:s.billMinimumUsd});
-  const target=check.plans[1];
+  const target=check.primaryPlan;
   const stage=!phase?'原策略':!check.net?'起步':target.gap>0?'积累储备':target.orders===2?'分批管理':target.orders===1?'单批管理':'现金起步';
   const risk=snapshotDrawdown(appState.historySnapshots);
   const due=today>=cycle.dueDate;
@@ -592,7 +597,7 @@ function todayPlan(summary) {
       ${metric(round?'本轮现金上限':'可锁定现金',outdated?'—':money(available))}
       ${metric('30 天到期面值',money(r.due))}
       ${metric('防守缺口',money(target.gap))}</div>
-      <small>目标防守 15% · 长留 3% · 卫星上限 10%。
+      <small>目标防守 ${check.primaryTarget}% · 长留 3% · 卫星上限 10%。
         ${target.orders==null?'未填短债门槛，先留现金。':target.orders===0?'未到单批门槛。':target.orders===1?'短债预算达到一批门槛。':'短债预算达到两批门槛。'}
         ${!round && !m.valid?'指数待更新。':''}${planned?'本月使用单独预算。':''}</small>
       ${!round && link!==lockButton?lockButton:''}${lockedInfo}
@@ -641,7 +646,7 @@ function renderOverviewTab(s, today) {
   const planned=mode?previewContributions(s,appState.settings,{savings:0}):null;
   const allocation = `<section class="card">${heading('配置与目标',nav('settings','调整目标'))}
     ${mode?`<div class="alloc-list">
-      <div class="split line">防守目标 15%<strong>${money(planned.plans[1].goal)}</strong></div>
+      <div class="split line">防守目标 ${planned.primaryTarget}%<strong>${money(planned.primaryPlan.goal)}</strong></div>
       <div class="split line">卫星上限 10%<strong>当前 ${planned.weight.toFixed(1)}%</strong></div>
       <small>扣除在途与账内应急预留。只用新增资金补防守缺口，余下归核心。</small>
     </div>`:`<div class="alloc-list">${s.allocations.map((a,i)=>`<div>
@@ -1546,7 +1551,7 @@ function planEstimate(model) {
   if (!model.signal || !(budgetFor(cycle)>0)) return '';
   if (appState.settings.accumulate) {
     const b=budgetFor(cycle),code=model.signal.code;
-    const amount=Math.round(b*(code==='red' ? .5 : code==='yellow' ? .75 : 1)*100)/100;
+    const amount=Math.round(b*(code==='red' ? 0 : code==='yellow' ? .5 : 1)*100)/100;
     return `<details id="planEstimate" ${watch.estimateOpen?'open':''}><summary>起步模式 · 月度计划参考</summary>
       <div class="split line">基础额投核心<strong>${money(amount)}</strong></div>
       <div class="split line">基础额转防守<strong>${money(b-amount)}</strong></div>
@@ -1657,7 +1662,7 @@ function planOverview(summary) {
   const funds=planFunds(appState,summary,0,'green');
   return `<details class="plan-sources" id="planSources" ${ui.sourcesOpen?'open':''}>
     <summary>奖金、在途与防守资金</summary>
-    <p>${split!=null ? `年度奖金单独分配 · ${Number(split)}% 核心 / ${100-Number(split)}% 直接短债` : '奖金比例未设置'} · ${nav('sandbox','测算奖金')}</p>
+    <p>${split!=null ? `年度奖金单独分配 · ${Number(split)}% 核心 / ${100-Number(split)}% 直接短债` : '超额结余与年度奖金优先补满防守目标，余下全部投入核心'} · ${nav('sandbox','测算奖金')}</p>
     <div class="split line">在途 · 待到账核对<strong>${money(summary.inTransitUsd)}</strong></div>
     <div class="split line">A 池 · 过渡基金<strong>${money(summary.cashEtfUsd)}</strong></div>
     <div class="split line">B 池 · 未到期短债估值<strong>${money(funds.pool)}</strong></div>
@@ -3149,7 +3154,7 @@ function allocationReview(summary) {
   const s=appState.settings;
   if (!s.accumulate) return '';
   const now=previewContributions(summary,s,{savings:0,minimum:s.billMinimumUsd});
-  const plan=now.plans[1],quarter=Math.ceil(Number(monthKey().slice(5))/3);
+  const plan=now.primaryPlan,quarter=Math.ceil(Number(monthKey().slice(5))/3);
   const start=monthKey().slice(0,5)+String(3*quarter-2).padStart(2,'0');
   const buys=appState.transactions.filter(t=>t.date>=start && t.date<=getTodayStr() && /buy/i.test(t.action));
   const extra=buys.reduce((v,t)=>v+(t.reserveAllocation?reserveTotal(t.reserveAllocation):0),0)/100;
@@ -3162,7 +3167,7 @@ function allocationReview(summary) {
     <small>按本机当前配置核对，独立于上方复盘周期。不会自动切换策略或卖出持仓。</small>
     ${row('扣除应急金和在途后的资产',money(now.net))}
     ${goal>0?row('资产目标进度',(now.net*100/goal).toFixed(1)+'%'):''}
-    ${row('防守缺口 · 目标 15%',money(plan.gap))}
+    ${row('防守缺口 · 目标 '+now.primaryTarget+'%',money(plan.gap))}
     ${row('卫星直接占比 · 上限 10%',now.weight.toFixed(1)+'%')}
     ${now.need?row('仅靠新增资金降至上限还需',money(now.need)):''}
     ${row('本季已标记额外加仓',money(extra))}
@@ -3461,7 +3466,7 @@ function renderSettings(summary) {
     </div></details>
   </section>
   <section class="card">${heading(s.accumulate?'正在使用起步模式':'正在使用原策略','<button type="button" data-phase class="btn-link">切换策略 →</button>')}
-    <small>${s.accumulate?'防守目标 15%，卫星上限 10%。下方自定义目标、五色阈值和蓝灯倍数只在原策略生效。其余设置两种模式共用。':'可切换到起步模式，原配置始终保留。'}</small>
+    <small>${s.accumulate?'当前防守目标 '+defTarget()+'%，卫星上限 10%。下方自定义五色阈值和蓝灯倍数只在原策略生效，防守目标与其余设置两种模式共用。':'可切换到起步模式，原配置始终保留。'}</small>
   </section>
   ${planSettings(s)}
   <section class="card">${heading('月度计划与资产目标')}
@@ -3646,8 +3651,8 @@ function openGrowth(summary) {
       <details><summary>短债门槛与估值情景</summary>
         <div class="form-grid">${entry('Min','券商单笔最低面值（始终为美元）',settings.accumulate && settings.billMinimumUsd || '')}
         <label><span class="field-label">草案情景</span><select class="select-field" id="growColor">
-          <option value="green">常规 · 先补防守缺口</option><option value="yellow">黄灯 · 基础额的 75%</option>
-          <option value="red">红灯 · 基础额的 50%</option></select></label></div>
+          <option value="green">常规 · 先补防守缺口</option><option value="yellow">黄灯 · 基础额的 50%</option>
+          <option value="red">红灯 · 基础额暂停（0%）</option></select></label></div>
         <small>蓝紫灯按常规分配新增结余，已锁定的加仓储备在策略试算中另算。黄红灯剩余全部留作防守。</small>
       </details>
     </form>
@@ -3693,7 +3698,7 @@ function openGrowth(summary) {
       ${settings.accumulate && settings.monthBudget?.cycleKey===cycle.cycleKey && !cycle.completed?'<button type="button" class="btn-link" id="resetBudget">恢复常规月度金额</button>':''}
     </section>
     <div class="growth-options">${r.plans.map(p=>`<section class="card trial">
-      ${heading('防守 '+p.target+'%',p.target===15?'<small>候选方案</small>':'')}
+      ${heading('防守 '+p.target+'%',p.target===r.primaryTarget?'<small>当前目标</small>':'')}
       ${row('新增核心',cash(p.core))}${row('新增防守',cash(p.defense))}${row('尚缺防守',cash(p.gap))}
       <small>含新增资金后，按目标可规划的短债约 ${formatMoney(p.bills)}。</small>
       ${p.orders==null?'':`<p>${['先留现金','够一批','可分两批'][p.orders]}<small>按目标比例，一批约需总资产 ${formatMoney(p.threshold)}，两批约需 ${formatMoney(p.twoLots)}。</small></p>`}
@@ -3702,7 +3707,7 @@ function openGrowth(summary) {
       ${heading('组合压力测试','<small>按新增后的实际仓位</small>')}
       <small>假设核心跌 40%、卫星跌 60%、防守不变。各方案仅用本月结余调整，不假设已经达到目标。</small>
       ${r.after?r.plans.map(p=>row('防守目标 '+p.target+'% · 组合跌幅',pct(p.risk))).join(''):'<p>有资产或结余后显示。</p>'}
-      ${r.plans[1].risk>=30?'<p class="warn-text">在 15% 方案下，此情景会触及 30% 回撤。请先核对生活资金和持仓集中度，再决定是否额外加仓。</p>':''}
+      ${r.primaryPlan.risk>=30?`<p class="warn-text">在 ${r.primaryTarget}% 目标下，此情景会触及 30% 回撤。请先核对生活资金和持仓集中度，再决定是否额外加仓。</p>`:''}
       <small>这是单次假设冲击，不包含交易、汇率和后续加仓。实际损失可能更大。</small>
     </section>
     <section class="card trial">
@@ -3750,7 +3755,7 @@ function openTrial(summary) {
         ${input('Budget','基础定投（美元）',budgetFor(cycle) || '')}
         ${input('Draw','距高点回撤 %',percent,'max="99.999999" placeholder="输入假设回撤"')}
         ${input('Pe','远期 PE',prior,'placeholder="可留空"')}
-        <label><span class="field-label">对照防守目标</span><select class="select-field" id="trialTarget"><option value="10">10%</option><option value="15" selected>15%</option><option value="20">20%</option></select></label>
+        <label><span class="field-label">对照防守目标</span><select class="select-field" id="trialTarget"><option value="10" ${defTarget()===10?'selected':''}>10%</option><option value="15" ${defTarget()===15?'selected':''}>15%</option><option value="20" ${defTarget()===20?'selected':''}>20%</option></select></label>
       </div>
       <small>${model.valid?'指数快照 '+esc(stamp || '日期未知')+' · '+(closingObservation(model.sp)?'盘后报价':'未确认收盘'):'暂缺有效指数，可输入假设值'}。回撤填正数，两栏使用相同的回撤与估值。${prior===''?'缺少估值时只判断蓝紫灯。':''}</small>
       <div class="actions"><button type="button" class="btn-link" id="trialReload">重新读取账本与快照</button>
@@ -3881,7 +3886,7 @@ function trialResults(r,o,s) {
     ${r.invalid?'<p class="warn-text">请核对起始金额、备用金上限、蓝灯 30% 上限与各档已用额。</p>':
       r.steps.map(x=>`<div class="split line"><div><strong>${x.level}% · ${x.status}</strong><small>预算 ${usd(x.amount)}　已用 ${usd(x.paid)}</small></div><span>本次 ${usd(x.fill)}</span></div>`).join('')}
     ${!r.invalid && r.owed>0?`<p>待到账后核对 ${usd(r.owed)}，退出紫灯则取消。</p>`:''}
-    <small>草案按 10% / 15% 回撤加至 1.5 / 2 倍，紫灯按剩余储备的 25%、20%、20%、35% 分批。同轮补仓一次。远期 PE 达 24 或超过 26 分别保留 75% 或 50% 基础投入。仅作情景比较，不推断历史收盘或成交。</small>
+    <small>草案按 10% / 15% 回撤加至 1.5 / 2 倍，紫灯按剩余储备的 25%、20%、20%、35% 分批。同轮补仓一次。远期 PE 达 24 或超过 26 分别保留 50% 或 0% 基础投入。仅作情景比较，不推断历史收盘或成交。</small>
   </section>`;
 }
 
@@ -3900,7 +3905,7 @@ function renderSandboxTab(s) {
   const after = s.defenseUsd + (s.coreUsd+s.satelliteUsd)*(1+sb.shock/100);
   const gap = s.allocations.map(a=>Math.max(0,(s.totalValueUsd+sb.extra)*a.targetPct/100-a.valueUsd));
   const totalGap = gap.reduce((a,b)=>a+b,0);
-  const phase = appState.settings.accumulate && previewContributions(s,appState.settings,{savings:sb.extra}).plans[1];
+  const phase = appState.settings.accumulate && previewContributions(s,appState.settings,{savings:sb.extra}).primaryPlan;
   return `<section class="card">${heading('长期复利模拟',nav('more','返回更多'))}
     <small>从当前总资产出发，按月末投入和年末追加估算。仅为假设，未计税费。</small>
     <div class="form-grid">${field('years','年数',sb.years)}${field('monthlyUsd','每月投入 (USD)',monthly)}${field('annualBonusUsd','每年追加 (USD)',sb.annualBonusUsd)}${field('coreCagr','假设年化 %',sb.coreCagr)}</div>
@@ -4470,7 +4475,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261216-aster',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261217-strategy',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);

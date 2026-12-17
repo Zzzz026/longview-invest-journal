@@ -453,7 +453,8 @@ export function planFunds(state, summary, budget, code) {
   const broker = balance(settled.filter(c=>['Schwab','Demo Broker'].includes(c.account)));
   const protectedUsd = Math.max(0,Number(s.protectedUsd)||0);
   const spendable = Math.max(0,broker-Math.max(0,protectedUsd-bank));
-  const pool = summary.tbills.reduce((sum,b)=>sum+(b.daysLeft>0 ? b.presentValUsd : 0),0);
+  const tbillPool = summary.tbills.reduce((sum,b)=>sum+(b.daysLeft>0 ? b.presentValUsd : 0),0);
+  const pool = tbillPool + Number(summary.cashEtfUsd || 0);
   const primary = s.coreSymbol;
   const cap = Math.max(0, Number(s.reserveUsd)||0);
   const room = primary ? Math.min(pool,s.reserveUsd==null ? pool : cap) : Math.min(cap,Math.max(0,spendable-budget));
@@ -462,7 +463,7 @@ export function planFunds(state, summary, budget, code) {
   const min = primary ? Number(s.blueMin ?? 1.5) : 1.5;
   const max = primary ? Number(s.blueMax ?? 2) : 1.5;
   const tranche = factor=>code==='purple' ? room : code==='blue' ? Math.min(room,Math.max(0,budget*(factor-1))) : 0;
-  return {bank,broker,spendable,protectedUsd,pool,base,defense:budget-base,low:tranche(min),high:tranche(max)};
+  return {bank,broker,spendable,protectedUsd,pool,tbillPool,base,defense:budget-base,low:tranche(min),high:tranche(max)};
 }
 
 // 本机试算只读入已结算余额。按分计算各档，末档承接舍入差额。
@@ -477,12 +478,15 @@ export function previewStrategy(state, summary, opt) {
   const broker=cents(f.spendable);
   const held=opt.completed?0:monthly;
   const cashLeft=Math.max(0,broker-held);
-  const cashHold=Math.max(0,keep-bank-cents(summary.cashEtfUsd));
-  const cash=Math.max(0,cashLeft-cashHold);
-  const eligible=Math.max(0,cashLeft+cents(f.pool)-cashHold);
+  const etf=cents(summary.cashEtfUsd);
+  const tbills=cents(f.tbillPool);
+  const cashHold=Math.max(0,keep-bank);
+  const cash=Math.max(0,cashLeft+etf-cashHold);
+  const eligible=Math.max(0,cashLeft+etf+tbills-cashHold);
   const due=summary.tbills.filter(b=>b.daysLeft>0 && b.daysLeft<=30)
     .reduce((v,b)=>v+cents(b.faceValueUsd),0);
-  const target=Math.round(net*opt.target/100);
+  const targetPct=opt.target ?? Number(state.settings?.targets?.cash ?? 10);
+  const target=Math.round(net*targetPct/100);
   const paid=opt.paid.map(cents);
   const blue=cents(opt.blue);
   const used=blue+paid.reduce((a,b)=>a+b,0);
@@ -495,7 +499,7 @@ export function previewStrategy(state, summary, opt) {
   const light=draw==null?null:evaluateTrafficLight(idx);
   const old=legacy?planFunds(state,summary,usd(monthly),legacy.code):null;
   const code=light?.code;
-  const base=code?Math.round(monthly*(code==='red' ? .5 : code==='yellow' ? .75 : 1)):null;
+  const base=code?Math.round(monthly*(code==='red' ? 0 : code==='yellow' ? .5 : 1)):null;
   const limit=Math.floor(start*3/10);
   const pool=Math.max(0,start-blue);
   const cuts=[0,25,45,65,100].map(x=>Math.round(pool*x/100));
@@ -528,10 +532,10 @@ export function previewStrategy(state, summary, opt) {
   });
   const invalid=used>start || start>maxPlan || blue>limit || steps.some(s=>s.status==='超出预算');
   return {old,legacy,light,steps,invalid,base:base==null?null:usd(base),extra:usd(extra),
-    broker:f.broker,protectedUsd:f.protectedUsd,reserved:usd(held),keep:usd(keep),due:usd(due),bills:f.pool,
+    broker:f.broker,protectedUsd:f.protectedUsd,reserved:usd(held),keep:usd(keep),due:usd(due),bills:f.tbillPool,
     target:usd(target),funded:usd(eligible),cash:usd(cash),usable:usd(usable),start:usd(start),used:usd(used),
     expired:usd(expired),limit:usd(limit),blueRoom:usd(blueRoom),left:usd(left),owed:usd(owed),deepest,short:usd(Math.max(0,held-broker)),
-    gap:usd(Math.max(0,keep-bank-cents(summary.cashEtfUsd)-cashLeft-cents(f.pool)))};
+    gap:usd(Math.max(0,keep-bank-etf-cashLeft-tbills))};
 }
 
 // 起步期只模拟新增资金，不推定存量买入的用途。所有分配先换成美分。
@@ -554,7 +558,7 @@ export function previewContributions(summary, settings, opt) {
   const split=target=>{
     const goal=Math.round(after*target/100);
     const short=Math.max(0,goal-defense);
-    const normal=opt.color==='red' ? Math.round(base*.5) : opt.color==='yellow' ? Math.round(base*.75) : null;
+    const normal=opt.color==='red' ? 0 : opt.color==='yellow' ? Math.round(base*.5) : null;
     const add=normal==null ? Math.min(free-base,short) : free-normal;
     const flexible=Math.max(0,Math.min(goal,defense+add)-Math.round(after*.03));
     const minimum=cents(opt.minimum);
@@ -566,11 +570,14 @@ export function previewContributions(summary, settings, opt) {
       threshold:minimum ? usd(Math.ceil(minimum*200/(target-3))) : null,
       twoLots:minimum ? usd(Math.ceil(minimum*400/(target-3))) : null};
   };
+  const cfgTarget=Number(settings?.targets?.cash);
+  const primaryTarget=Number.isFinite(cfgTarget) && cfgTarget>0 && cfgTarget<=50 ? cfgTarget : 10;
   return {net:usd(assets),after:usd(after),living:usd(living),unfunded:usd(Math.max(0,gap-living)),
     missingCash:usd(requested-emergency),
     base:usd(base),free:usd(free),cap,need:need==null?null:usd(need),
     months:!need ? need : savings ? Math.ceil((Math.max(0,gap)+need)/savings) : null,
     weight:assets ? satellite*100/assets : 0,next:after ? satellite*100/after : 0,
+    primaryTarget,primaryPlan:split(primaryTarget),
     plans:[10,15,20].map(split)};
 }
 
