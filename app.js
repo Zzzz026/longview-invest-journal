@@ -15,9 +15,10 @@ import {
   projectGoal,
   confirmedRound,
   validAccumulation,
-  snapshotDrawdown
-} from './finance.js?v=20261222-lightfix';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-lightfix';
+  snapshotDrawdown,
+  defenseTiers
+} from './finance.js?v=20261222-2';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-2';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -27,7 +28,7 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261222-lightfix';
+} from './market-fx.js?v=20261222-2';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -35,12 +36,12 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261222-lightfix';
+} from './cloud-sync.js?v=20261222-2';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
   renderMonthlyIncomeBarsSvg
-} from './charts.js?v=20261222-lightfix';
+} from './charts.js?v=20261222-2';
 
 const STORAGE_STATE_KEY = 'longview_private_ledger_v1';
 const STORAGE_PREFS_KEY = 'longview_ui_prefs_v1';
@@ -301,6 +302,10 @@ function renderApp(reason) {
     }
   }
 
+  // 版本号取自当前实际运行的脚本地址，缓存了旧版时会显示旧版本。
+  const footerVersion = document.getElementById('footerVersion');
+  if (footerVersion) footerVersion.textContent = '版本 ' + (new URL(import.meta.url).searchParams.get('v') || '未知');
+
   // 页脚汇率与更新时间（规范第 4 节）
   const footerFx = document.getElementById('footerFxInfo');
   if (footerFx) {
@@ -437,7 +442,7 @@ function phaseSetup() {
   showModal(`<div class="trial" id="phaseSetup">
     ${heading('起步与积累','<small>可随时切回原策略</small>')}
     <p>先留生活资金。每月用已到账的结余规划；超出基础额的实际结余与年度奖金优先补满防守目标，余下全部投入核心。</p>
-    <div class="split line">防守目标<strong>${dt}% · 长留 3%</strong></div>
+    <div class="split line">防守目标<strong>${dt}% · 全部可用于加仓</strong></div>
     <div class="split line">卫星上限<strong>10% · 不自动补仓</strong></div>
     <div class="split line">绿灯 / 黄灯 / 红灯<strong>基础额的 100% / 50% / 0%</strong></div>
     <p>防守优先留现金或过渡短债 ETF，达到短债门槛后再考虑一批或两批。每季度复核配置，不自动切换比例。</p>
@@ -503,7 +508,7 @@ function openRound() {
       ${round?'':field('roundHigh','当时的 52 周高点',canUse?m.high:'','number','required min="0.0001"')+
         field('roundCash','触发时已有储备（美元）',maxBudget,'number',`required min="0" max="${maxBudget}"`)}
     </div>
-    ${round?'':`<small>当前核对上限 ${formatMoney(maxBudget)}，已剔除应急金、本月预留与长期防守。含未到期短债估值，实际加仓另受已结算现金限制。若此前已成交，请先核对起始额度和标记。</small>`}
+    ${round?'':`<small>当前核对上限 ${formatMoney(maxBudget)}，已剔除应急金与本月预留。含未到期短债估值，实际加仓另受已结算现金限制。若此前已成交，请先核对起始额度和标记。</small>`}
     <p id="roundPreview" role="status"></p>
     <label><input required type="checkbox" id="roundVerified"> 已核对交易日、收盘数据和本轮记录</label>
     <div class="actions"><button type="submit" class="btn-primary" id="roundSave">确认收盘</button><button type="button" class="btn-outline" id="roundCancel">取消</button></div>
@@ -606,7 +611,7 @@ function todayPlan(summary) {
       ${metric(round?'本轮现金上限':'可锁定现金',outdated?'—':money(available))}
       ${metric('30 天到期面值',money(r.due))}
       ${metric('防守缺口',money(target.gap))}</div>
-      <small>目标防守 ${check.primaryTarget}% · 长留 3% · 卫星上限 10%。
+      <small>目标防守 ${check.primaryTarget}%，全部可用于蓝紫灯加仓 · 卫星上限 10%。
         ${target.orders==null?'未填短债门槛，先留现金。':target.orders===0?'未到单批门槛。':target.orders===1?'短债预算达到一批门槛。':'短债预算达到两批门槛。'}
         ${!round && !m.valid?'指数待更新。':''}${planned?'本月使用单独预算。':''}</small>
       ${!round && link!==lockButton?lockButton:''}${lockedInfo}
@@ -3714,7 +3719,7 @@ function openGrowth(summary) {
       ${settings.accumulate && !cycle.completed && value('growSavings')!==''?`<div class="actions"><button type="button" id="applyBudget" class="btn-outline">${r.base?'仅本月采用 '+formatMoney(r.base)+' 基础额':'本月暂停定投'}</button></div><small>只保存本月基础额，灯色调整另算，下月恢复原计划。</small>`:''}
       ${settings.accumulate && settings.monthBudget?.cycleKey===cycle.cycleKey && !cycle.completed?'<button type="button" class="btn-link" id="resetBudget">恢复常规月度金额</button>':''}
     </section>
-    <div class="growth-options">${r.plans.map(p=>`<section class="card trial">
+    <div class="growth-options">${r.plans.map(p=>`<section class="card trial ${p.target===r.primaryTarget?'current':''}">
       ${heading('防守 '+p.target+'%',p.target===r.primaryTarget?'<small>当前目标</small>':'')}
       ${row('新增核心',cash(p.core))}${row('新增防守',cash(p.defense))}${row('尚缺防守',cash(p.gap))}
       <small>含新增资金后，按目标可规划的短债约 ${formatMoney(p.bills)}。</small>
@@ -3736,7 +3741,7 @@ function openGrowth(summary) {
       <small>按直接持有的全部卫星资产估算，不含指数内的间接持仓。假设其他资产、价格和汇率保持不变，新增资金不买卫星。${active(summary).some(h=>!h.quoted)?'缺价持仓暂按成本估算。':''}</small>
       <details><summary>计算口径与短债门槛</summary>
         <p>当前资产 ${cash(r.net)}，已剔除在途与账内应急金。防守目标按新增后 ${cash(r.after)} 计算。常规情景先保基础额，再补防守缺口，多余部分投入核心。</p>
-        <p>目标内实际防守资金先留总资产的 3%，剩余一半作为短债预算。按面值近似，包含已有短债，未扣除不可立即动用的资产。这里只判断规模，实际可买数量取决于券商报价、最低数量和已结算余额。</p>
+        <p>目标内实际防守资金的一半作为短债预算。按面值近似，包含已有短债，未扣除不可立即动用的资产。这里只判断规模，实际可买数量取决于券商报价、最低数量和已结算余额。</p>
       </details>
     </section>`;
     get('applyBudget')?.addEventListener('click',()=>{
@@ -3772,7 +3777,7 @@ function openTrial(summary) {
         ${input('Budget','基础定投（美元）',budgetFor(cycle) || '')}
         ${input('Draw','距高点回撤 %',percent,'max="99.999999" placeholder="输入假设回撤"')}
         ${input('Pe','远期 PE',prior,'placeholder="可留空"')}
-        <label><span class="field-label">对照防守目标</span><select class="select-field" id="trialTarget"><option value="10" ${defTarget()===10?'selected':''}>10%</option><option value="15" ${defTarget()===15?'selected':''}>15%</option><option value="20" ${defTarget()===20?'selected':''}>20%</option></select></label>
+        <label><span class="field-label">对照防守目标</span><select class="select-field" id="trialTarget">${defenseTiers(defTarget()).map(n=>`<option value="${n}" ${n===defTarget()?'selected':''}>${n}%${n===defTarget()?' · 当前目标':''}</option>`).join('')}</select></label>
       </div>
       <small>${model.valid?'指数快照 '+esc(stamp || '日期未知')+' · '+(closingObservation(model.sp)?'盘后报价':'未确认收盘'):'暂缺有效指数，可输入假设值'}。回撤填正数，两栏使用相同的回撤与估值。${prior===''?'缺少估值时只判断蓝紫灯。':''}</small>
       <div class="actions"><button type="button" class="btn-link" id="trialReload">重新读取账本与快照</button>
@@ -3876,26 +3881,26 @@ function trialResults(r,o,s) {
     o.blueDone && r.light.code==='blue'?'已标记本月蓝灯额外投入。':r.deepest && r.light.code==='blue'?'本轮进过紫灯，回蓝仅保留 1 倍。':'按已结算现金和本轮剩余额度共同封顶。';
   return `<div class="two-col-grid trial-pair">
     ${card(appState.settings.accumulate?'原策略':'当前规则',r.legacy,old?.base,oldExtra,'沿用原测算口径，含未兑付短债的额度仅供参考，不代表可用现金。')}
-    ${card((appState.settings.accumulate && o.target===15?'起步模式 · ':'对照方案 · ')+o.target+'%',r.light,r.base,r.invalid || !r.light?'—':usd(r.extra),memo)}
+    ${card((appState.settings.accumulate && o.target===defTarget()?'起步模式 · ':'对照方案 · ')+o.target+'%',r.light,r.base,r.invalid || !r.light?'—':usd(r.extra),memo)}
   </div>
   <section class="card trial">
     ${heading('本轮资金','<small>全部按美元</small>')}
     ${o.start==null && (r.used || r.deepest)?'<p class="warn-text">本轮已经开始。当前额度来自最新余额估算，可能包含后来新增的结余。请填写触发时的实际起始额度再核对分档。</p>':''}
     <div class="stats">${metric('可立即加仓',r.invalid?'—':usd(r.usable))}${metric('30 天内到期面值',usd(r.due))}${metric('本轮已用',usd(r.used))}</div>
     ${!r.invalid && r.left>r.funded+.005?'<small class="warn-text">手填剩余额度超过可核对资金，差额不计入当前可用现金。</small>':''}
-    ${r.short || r.gap?`<p class="warn-text">${r.short?'基础预算还差 '+usd(r.short)+'。':''}${r.gap?'长期预留缺口 '+usd(r.gap)+'。':''}</p>`:''}
+    ${r.short?`<p class="warn-text">基础预算还差 ${usd(r.short)}。</p>`:''}
     ${row('起始额度'+(o.start==null?' · 估算':' · 手填'),usd(r.start))}
     ${r.expired && !r.invalid?row('已关闭档位 · 不再追补',usd(r.expired)):''}
     ${row('剩余总额度 · 含未到账部分',r.invalid?'—':usd(r.left))}
     ${row('蓝灯还能用',r.invalid?'—':usd(r.blueRoom))}
     ${r.invalid?'':row('本次情景后未触发的紫灯档',r.steps.filter(x=>x.status==='尚未触发').length+' / 4')}
-    <small>已用额只扣预算，账本余额已反映成交，不重复扣现金。默认取防守目标扣除 3% 长期预留、符合条件的资金加本轮已用、已设上限三者中的最低值。</small>
+    <small>已用额只扣预算，账本余额已反映成交，不重复扣现金。默认取防守目标、符合条件的资金加本轮已用、已设上限三者中的最低值。</small>
     <details><summary>查看现金和预留明细</summary>
       ${row('券商已结算',usd(r.broker))}${row('账内应急金 · 银行优先',usd(r.protectedUsd))}
       ${row('本月基础预算预留',usd(r.reserved))}${row('草案防守目标',usd(r.target))}
-      ${row('其中长期预留',usd(r.keep))}${row('未到期短债估值',usd(r.bills))}
+      ${row('未到期短债估值',usd(r.bills))}
       ${row('预留后券商现金',usd(r.cash))}${row('在途 · 不计入可用',usd(s.inTransitUsd))}
-      <small>目标按扣除在途与账内应急金后的资产计算。先留足本月基础预算，长期预留依次由剩余银行现金、防守基金、券商现金和短债覆盖。到期面值需到账核对后才计入现金。</small>
+      <small>目标按扣除在途与账内应急金后的资产计算。先留足本月基础预算，其余券商现金、防守基金和短债可用于加仓，银行现金需先转到券商。到期面值需到账核对后才计入现金。</small>
     </details>
   </section>
   <section class="card trial">
@@ -4497,7 +4502,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-lightfix',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-2',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);

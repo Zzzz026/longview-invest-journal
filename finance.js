@@ -484,16 +484,13 @@ export function previewStrategy(state, summary, opt) {
   const f=planFunds(state,summary,0,'green');
   const monthly=cents(opt.budget);
   const net=cents(summary.totalValueUsd-summary.inTransitUsd-f.protectedUsd);
-  const keep=Math.round(net*.03);
-  const bank=cents(f.bank-f.protectedUsd);
   const broker=cents(f.spendable);
   const held=opt.completed?0:monthly;
   const cashLeft=Math.max(0,broker-held);
   const etf=cents(summary.cashEtfUsd);
   const tbills=cents(f.tbillPool);
-  const cashHold=Math.max(0,keep-bank);
-  const cash=Math.max(0,cashLeft+etf-cashHold);
-  const eligible=Math.max(0,cashLeft+etf+tbills-cashHold);
+  const cash=cashLeft+etf;
+  const eligible=cash+tbills;
   const due=summary.tbills.filter(b=>b.daysLeft>0 && b.daysLeft<=30)
     .reduce((v,b)=>v+cents(b.faceValueUsd),0);
   const targetPct=opt.target ?? Number(state.settings?.targets?.cash ?? 10);
@@ -502,7 +499,7 @@ export function previewStrategy(state, summary, opt) {
   const blue=cents(opt.blue);
   const used=blue+paid.reduce((a,b)=>a+b,0);
   const maxPlan=state.settings.reserveUsd==null ? Infinity : cents(state.settings.reserveUsd);
-  const auto=Math.min(maxPlan,Math.max(0,target-keep),eligible+used);
+  const auto=Math.min(maxPlan,target,eligible+used);
   const start=opt.start==null?auto:cents(opt.start);
   const draw=opt.draw;
   const idx={current:100-draw,high52w:100,forwardPe:opt.pe};
@@ -543,10 +540,16 @@ export function previewStrategy(state, summary, opt) {
   });
   const invalid=used>start || start>maxPlan || blue>limit || steps.some(s=>s.status==='超出预算');
   return {old,legacy,light,steps,invalid,base:base==null?null:usd(base),extra:usd(extra),
-    broker:f.broker,protectedUsd:f.protectedUsd,reserved:usd(held),keep:usd(keep),due:usd(due),bills:f.tbillPool,
+    broker:f.broker,protectedUsd:f.protectedUsd,reserved:usd(held),due:usd(due),bills:f.tbillPool,
     target:usd(target),funded:usd(eligible),cash:usd(cash),usable:usd(usable),start:usd(start),used:usd(used),
-    expired:usd(expired),limit:usd(limit),blueRoom:usd(blueRoom),left:usd(left),owed:usd(owed),deepest,short:usd(Math.max(0,held-broker)),
-    gap:usd(Math.max(0,keep-bank-etf-cashLeft-tbills))};
+    expired:usd(expired),limit:usd(limit),blueRoom:usd(blueRoom),left:usd(left),owed:usd(owed),deepest,short:usd(Math.max(0,held-broker))};
+}
+
+// 可选的防守档位，始终包含当前目标。规划页取相邻三档。
+export const defenseTiers=target=>[...new Set([5,10,15,20,target])].sort((a,b)=>a-b);
+function nearTargets(target) {
+  const tiers=defenseTiers(target),at=tiers.indexOf(target);
+  return tiers.slice(Math.max(0,Math.min(at-1,tiers.length-3))).slice(0,3);
 }
 
 // 起步期只模拟新增资金，不推定存量买入的用途。所有分配先换成美分。
@@ -571,15 +574,15 @@ export function previewContributions(summary, settings, opt) {
     const short=Math.max(0,goal-defense);
     const normal=opt.color==='red' ? 0 : opt.color==='yellow' ? Math.round(base*.5) : null;
     const add=normal==null ? Math.min(free-base,short) : free-normal;
-    const flexible=Math.max(0,Math.min(goal,defense+add)-Math.round(after*.03));
+    const flexible=Math.min(goal,defense+add);
     const minimum=cents(opt.minimum);
     const leg=Math.floor(flexible/2);
     // 仅对新增后的实际敞口施压，不假设防守目标已经达到。
     const risk=after ? ((cents(summary.coreUsd)+free-add)*40+satellite*60)/after : 0;
     return {target,risk,goal:usd(goal),core:usd(free-add),defense:usd(add),gap:usd(Math.max(0,short-add)),
       bills:usd(leg),orders:minimum ? Math.min(2,Math.floor(leg/minimum)) : null,
-      threshold:minimum ? usd(Math.ceil(minimum*200/(target-3))) : null,
-      twoLots:minimum ? usd(Math.ceil(minimum*400/(target-3))) : null};
+      threshold:minimum ? usd(Math.ceil(minimum*200/target)) : null,
+      twoLots:minimum ? usd(Math.ceil(minimum*400/target)) : null};
   };
   const cfgTarget=Number(settings?.targets?.cash);
   const primaryTarget=Number.isFinite(cfgTarget) && cfgTarget>0 && cfgTarget<=50 ? cfgTarget : 10;
@@ -589,7 +592,7 @@ export function previewContributions(summary, settings, opt) {
     months:!need ? need : savings ? Math.ceil((Math.max(0,gap)+need)/savings) : null,
     weight:assets ? satellite*100/assets : 0,next:after ? satellite*100/after : 0,
     primaryTarget,primaryPlan:split(primaryTarget),
-    plans:[10,15,20].map(split)};
+    plans:nearTargets(primaryTarget).map(split)};
 }
 
 // 起步模式沿用原账本。仅在用户核对收盘并保存时推进本轮，盘中报价不写入状态。

@@ -977,7 +977,7 @@ details.card > summary {font-size:15px}
 /* 起步期规划和到期核对 */
 #growthResults,.growth-options {display:grid;gap:16px;min-width:0}
 .growth-options {grid-template-columns:repeat(3,minmax(0,1fr))}
-.growth-options .card:nth-child(2) {border-color:var(--accent-border);background:var(--accent-bg)}
+.growth-options .card.current {border-color:var(--accent-border);background:var(--accent-bg)}
 #growthResults .card {min-width:0;margin:0}
 #growthResults,.trial .metric-mid,#billCalendar,.trial .line {overflow-wrap:anywhere}
 #growthResults .stats,#billCalendar .stats {grid-template-columns:repeat(3,minmax(0,1fr))}
