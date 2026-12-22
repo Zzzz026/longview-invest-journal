@@ -1,0 +1,16 @@
+{
+  "name": "longview-invest-journal",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node tests/server.mjs",
+    "test": "node --test \"tests/unit/*.test.js\"",
+    "test:page": "node --test \"tests/page/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}
