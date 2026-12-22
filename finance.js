@@ -194,6 +194,58 @@ export function deriveHoldings(state) {
   return holdings.sort((a, b) => b.marketValueUsd - a.marketValueUsd);
 }
 
+// BRK/B、BRK.B、BRK-B 是同一只股票的不同写法
+export const symbolKey = sym => String(sym || '').trim().toUpperCase().replace(/[/-]/g, '.');
+
+/**
+ * 用嘉信 Positions 快照核对账本股数，只返回不一致的标的。
+ * check: { date, quantities: { 代码: 股数 }, skipped: [未核对的代码] }
+ */
+export function reconcilePositions(state, check) {
+  if (!check) return [];
+  const isBroker = tx => ['Schwab', 'Demo Broker'].includes(tx.account || 'Schwab');
+  const sumQty = txs => {
+    const map = new Map();
+    for (const h of deriveHoldings({ transactions: txs })) {
+      const key = symbolKey(h.symbol);
+      map.set(key, (map.get(key) || 0) + h.quantity);
+    }
+    return map;
+  };
+  const txs = state.transactions || [];
+  const broker = txs.filter(isBroker);
+  const now = sumQty(broker);
+  const asOf = sumQty(broker.filter(tx => tx.date <= check.date));
+  const elsewhere = sumQty(txs.filter(tx => !isBroker(tx)));
+  const names = new Map(broker.map(tx => [symbolKey(tx.symbol), String(tx.symbol || '').toUpperCase()]));
+  const statement = new Map();
+  for (const [sym, qty] of Object.entries(check.quantities)) {
+    statement.set(symbolKey(sym), qty);
+    names.set(symbolKey(sym), sym);
+  }
+  const skipped = new Set((check.skipped || []).map(symbolKey));
+  const same = (a, b) => Math.abs(a - b) < 0.001;
+
+  const rows = [];
+  for (const key of new Set([...statement.keys(), ...asOf.keys()])) {
+    if (!key || skipped.has(key)) continue;
+    const statementQty = statement.get(key) || 0;
+    const ledgerQty = asOf.get(key) || 0;
+    // 手动记账用的是本地日期，可能比美东日期晚一天，所以当前股数对得上也算一致。
+    if (same(statementQty, ledgerQty) || same(statementQty, now.get(key) || 0)) continue;
+    const ratio = ledgerQty > 0 ? statementQty / ledgerQty : 0;
+    rows.push({
+      symbol: names.get(key),
+      statementQty,
+      ledgerQty,
+      diff: statementQty - ledgerQty,
+      otherQty: elsewhere.get(key) || 0,
+      splitRatio: ratio >= 2 && Math.abs(ratio - Math.round(ratio)) < 1e-4 ? Math.round(ratio) : null
+    });
+  }
+  return rows.sort((a, b) => a.symbol.localeCompare(b.symbol));
+}
+
 /**
  * 汇总组合总市值、累计净投入、USD/CNY 双口径回报与三格配置占比
  */

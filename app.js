@@ -8,6 +8,7 @@ import {
   formatPct,
   formatQty,
   computePortfolioSummary,
+  reconcilePositions,
   indexSignal,
   setReport,
   validReport,
@@ -19,8 +20,8 @@ import {
   validAccumulation,
   snapshotDrawdown,
   defenseTiers
-} from './finance.js?v=20261222-5';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-5';
+} from './finance.js?v=20261222-7';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-7';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -31,7 +32,7 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261222-5';
+} from './market-fx.js?v=20261222-7';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -39,12 +40,12 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261222-5';
+} from './cloud-sync.js?v=20261222-7';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
   renderMonthlyIncomeBarsSvg
-} from './charts.js?v=20261222-5';
+} from './charts.js?v=20261222-7';
 
 const STORAGE_STATE_KEY = 'longview_private_ledger_v1';
 const STORAGE_PREFS_KEY = 'longview_ui_prefs_v1';
@@ -201,6 +202,10 @@ function prepareBackup(json) {
       || r.confirmedOn<b.maturityDate || typeof r.cashIncluded!=='boolean' || !Number.isFinite(r.creditedUsd)
       || (r.cashIncluded ? r.creditedUsd!==0 : !(r.creditedUsd>0 && r.creditedUsd<=b.faceValueUsd)));
   })) throw new Error('请核对短债兑付记录');
+  const pc=next.positionsCheck;
+  if (pc!=null && (!isRecord(pc) || !/^\d{4}-\d{2}-\d{2}$/.test(pc.date) || !isRecord(pc.quantities)
+      || !Object.values(pc.quantities).every(Number.isFinite)
+      || !Array.isArray(pc.skipped) || !pc.skipped.every(s=>typeof s==='string'))) throw new Error('请核对持仓核对记录');
   computePortfolioSummary(next, ui.fxInfo.rate, getTodayStr());
   return next;
 }
@@ -636,6 +641,7 @@ function renderOverviewTab(s, today) {
   const colors = ['var(--accent)', 'var(--accent-mid)', 'var(--accent-soft)'];
   const goal = Number(appState.settings.goalUsd);
   const total = s.totalValueUsd;
+  const mismatched = reconcilePositions(appState,appState.positionsCheck).length;
   const period = cycle.completed ? '已完成' : days < 0 ? `已过计划日 ${-days} 天` : days ? `还有 ${days} 天` : '今天';
   const welcome = !total && !appState.transactions.length && !appState.capitalFlows.length;
   const hero = `${lastEntry ? '<div class="split">已记入本页账本<button class="btn-link" data-undo>撤销刚才的记录</button></div>' : ''}<section class="card hero">
@@ -648,6 +654,7 @@ function renderOverviewTab(s, today) {
       ${metric('年化回报 · XIRR', hasCost && xirr?.spanDays >= 45 ? formatPct(xirr.ratePct) : '—')}
     </div>
     ${welcome ? `<div class="welcome"><span><strong>从第一笔记录开始</strong><small>本机保存，可导入已有账本</small></span>${nav('import','开始记账','btn-primary')}</div>` : ''}
+    ${mismatched ? `<p class="warn-text" id="positionAlert">${mismatched} 只股票的账本股数与嘉信账单不一致。${nav('import','去核对 →')}</p>` : ''}
     ${active(s).some(h => !h.quoted) ? '<p class="muted">部分持仓缺少报价，市值暂按成本估算。</p>' : ''}
     ${cny && hasCost ? `<p class="muted">资产回报 ${formatPct(s.assetContribPct)} · 汇率影响 ${formatPct(s.fxContribPct)} 个百分点（按账本汇率估算）</p>` : ''}
     ${goal > 0 ? `<div class="split">资产目标 ${money(goal)}<strong>${(100 * total / goal).toFixed(1)}%</strong></div>` : ''}
@@ -1323,6 +1330,29 @@ function health(summary) {
   });
   if (repeated.length) warnings.push(`${repeated.length} 笔成交与其他记录相同，请核对是否为分笔成交`);
   return warnings.length ? `<details class="card"><summary>账本检查 · ${warnings.length} 项待核对</summary>${warnings.map(w=>`<p>${w}</p>`).join('')}</details>` : '';
+}
+
+// 只提醒，不改账本。补记或更正成交后会自动重新比对。
+function positionMismatches(rows) {
+  return rows.map(r=>{
+    const reason=r.splitRatio ? `账单正好是账本的 ${r.splitRatio} 倍，可能是拆股` :
+      r.diff>0 ? '可能漏记了买入、股息再投资或转入' : '可能漏记了卖出或转出，或重复记了买入';
+    return `<div class="split line"><span>${esc(r.symbol)}
+      <small>账本 ${formatQty(r.ledgerQty)} 股 · 账单 ${formatQty(r.statementQty)} 股。${reason}${r.otherQty>0 ? `。另有 ${formatQty(r.otherQty)} 股记在其他账户，请看账户是否选错` : ''}</small></span>
+      <strong class="warn-text num">${r.diff>0?'少记':'多记'} ${formatQty(Math.abs(r.diff))} 股</strong></div>`;
+  }).join('');
+}
+
+function positionCheckCard() {
+  const check=appState.positionsCheck;
+  const rows=reconcilePositions(appState,check);
+  if (!rows.length) return '';
+  return `<section class="card" id="positionCheck">${heading('持仓核对')}
+    <p class="warn-text">${rows.length} 只股票的账本股数与 ${esc(check.date)} 的嘉信账单不一致。</p>
+    ${positionMismatches(rows)}
+    <small>请导入这段时间的 Transactions CSV，或手动补记、更正成交。股数对上后提醒会自动消失。</small>
+    <div class="actions"><button type="button" class="btn-outline" id="btnDismissCheck">已核对，不再提醒这次差异</button></div>
+  </section>`;
 }
 
 function agenda(key) {
@@ -2420,6 +2450,8 @@ function mergeLedgers(local,cloud,base,left,right) {
   if (pick(moneyGroups)) {
     for (const k of [...moneyGroups,'historySnapshots','lastCsvImportDate']) result[k]=structuredClone(local[k]);
     result.market.quotes={...cloud.market.quotes,...structuredClone(local.market.quotes)};
+    if (local.positionsCheck) result.positionsCheck=structuredClone(local.positionsCheck);
+    else delete result.positionsCheck;
   }
   const settingsLocal=pick(['settings']);
   const changed=(rows,groups)=>[...keys].some(id=>groups.includes(id.split(':')[0]) && base[id]!==rows[id]);
@@ -2669,9 +2701,14 @@ function backupPrompt(next,pending=null) {
   return window.confirm(`即将替换本机账本。${pending?.total?'本机有 '+pending.total+' 项待上传改动，选择云端可能丢失这些改动。'+describeGroups(pending)+'。':''}请先保留需要的备份。\n本机　${stats(appState)}\n备份　${stats(next)}\n确认替换？`);
 }
 
+function positionsCheckOf(pv) {
+  return {date:pv.asOfDate || getTodayStr(),quantities:pv.quantities,skipped:pv.uncheckedPositions.map(p=>p.symbol)};
+}
+
 function renderImportTab(summary) {
   const pv = ui.csvPreview;
   let previewHtml = '';
+  const mismatches = pv?.csvType === 'positions' ? reconcilePositions(pv.demo ? baseServerState : appState, positionsCheckOf(pv)) : [];
 
   if (ui.csvError) {
     previewHtml = `
@@ -2710,6 +2747,11 @@ function renderImportTab(summary) {
           <div class="num" style="font-size:12.5px; margin-bottom:10px;">
             仅更新价格与现金，不会新增交易或改变股数。识别 <strong>${pv.updatedPositions.length}</strong> 个持仓报价${pv.schwabCashUsd !== null ? `，并校准该券商已结算现金为 $${pv.schwabCashUsd.toFixed(2)}` : ''}。
           </div>
+          <div id="csvPositionCheck" role="status" style="margin-bottom:10px;">
+            ${mismatches.length ? `<p class="warn-text"><strong>${mismatches.length} 只股票的股数与账本不一致</strong>，请核对。确认更新不会改动账本股数。</p>${positionMismatches(mismatches)}`
+              : Object.keys(pv.quantities).length ? '<p class="gain">股数与账本一致。</p>' : '<p class="muted">账单里没有可核对的股票。</p>'}
+            ${pv.uncheckedPositions.length ? `<details><summary>${pv.uncheckedPositions.length} 项没有核对股数</summary>${pv.uncheckedPositions.map(p=>`<p>${escapeHtml(p.symbol)} · ${escapeHtml(p.reason)}</p>`).join('')}</details>` : ''}
+          </div>
           <div style="display:flex; gap:8px;">
             <button type="button" class="btn-primary" id="btnCommitCsv">确认更新行情与现金</button>
             <button type="button" class="btn-outline" id="btnCancelCsv">取消</button>
@@ -2728,6 +2770,7 @@ function renderImportTab(summary) {
     ${reservePanel()}
     ${fundingPanel(summary)}
     ${billSchedule(summary,true)}
+    ${positionCheckCard()}
     ${health(summary)}
     <section class="card">
       <div class="card-header" style="flex-wrap:wrap;">
@@ -2925,6 +2968,7 @@ function bindImportEvents() {
           deductCashFromBalances(buys,pending);
         }
       } else if (pv.csvType === 'positions') {
+        appState.positionsCheck = positionsCheckOf(pv);
         for (const p of pv.updatedPositions) {
           setPrice(p.symbol, p.price, 'CSV 导入');
         }
@@ -2952,6 +2996,12 @@ function bindImportEvents() {
       renderApp();
     });
   }
+
+  if (get('btnDismissCheck')) get('btnDismissCheck').onclick = () => {
+    delete appState.positionsCheck;
+    saveState();
+    renderApp();
+  };
 
   bindFunding();
   bindRedemption();
@@ -4540,7 +4590,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-5',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-7',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);

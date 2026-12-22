@@ -6,7 +6,7 @@
    - 收入页：同一主色系三档深浅月度柱状图
    ========================================================================== */
 
-import { formatMoney } from './finance.js?v=20261222-5';
+import { formatMoney } from './finance.js?v=20261222-7';
 const safeDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : '—';
 
 /**

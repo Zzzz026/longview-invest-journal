@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   formatMoney, formatPct, formatQty, computeXirr, deriveHoldings, computePortfolioSummary,
   signalBasis, signalRules, evaluateTrafficLight, indexSignal, planFunds, previewStrategy,
-  previewContributions, defenseTiers, confirmedRound, validAccumulation, snapshotDrawdown, projectGoal
+  reconcilePositions, previewContributions, defenseTiers, confirmedRound, validAccumulation, snapshotDrawdown, projectGoal
 } from '../../finance.js';
 import { ledger, buy, sell, near } from '../helpers.js';
 
@@ -262,4 +262,21 @@ test('长期规划：零收益时等于本金，通胀降低购买力', () => {
   near(assert, projectGoal({ ...base, inflation: 10 }).real, 2000);
   assert.equal(projectGoal({ ...base, target: 3400 }).required, 200);
   assert.equal(projectGoal({ ...base, years: 0 }), null);
+});
+
+test('持仓核对：只列出股数不一致的股票，并指出疑似拆股', () => {
+  const state = ledger({ transactions: [
+    buy('2026-01-01', 'SAME', 10, 1), buy('2026-01-01', 'SPLIT', 5, 1), buy('2026-01-01', 'SOLD', 3, 1),
+    buy('2026-01-01', 'BRK.B', 2, 1), buy('2026-01-01', 'BANKED', 4, 1, { account: 'Other Demo' })
+  ] });
+  const rows = reconcilePositions(state, { date: '2026-02-01', quantities: { SAME: 10, SPLIT: 20, 'BRK/B': 2, MISSED: 1 }, skipped: [] });
+  assert.deepEqual(rows.map(r => [r.symbol, r.ledgerQty, r.statementQty, r.splitRatio]),
+    [['MISSED', 0, 1, null], ['SOLD', 3, 0, null], ['SPLIT', 5, 20, 4]]);
+  assert.deepEqual(reconcilePositions(state, null), []);
+});
+
+test('持仓核对：账单日期之后的成交不算差异', () => {
+  const state = ledger({ transactions: [buy('2026-01-01', 'DEMO', 10, 1), buy('2026-02-05', 'DEMO', 5, 1)] });
+  const at = qty => reconcilePositions(state, { date: '2026-02-01', quantities: { DEMO: qty }, skipped: [] }).length;
+  assert.deepEqual([at(10), at(15), at(12)], [0, 0, 1]);
 });

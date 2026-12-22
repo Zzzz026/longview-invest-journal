@@ -114,6 +114,16 @@ test('导入持仓：更新价格和现金，不改成交记录', async () => {
   assert.equal(await page.innerText('.metric-hero'), '$5,200.00');
 });
 
+test('持仓核对：股数不一致时提醒，补记后自动消失', async () => {
+  await importCsv(statement);
+  await importCsv(positionsCsv(['DEMO', 'EXAMPLE FUND', '12', '$100.00', '$1,200.00', '$1,200.00']));
+  await page.locator('#positionAlert').waitFor();
+  assert.equal((await stored()).transactions.length, 1);
+  await importCsv(transactionsCsv(['03/17/2026', 'Buy', 'DEMO', 'EXAMPLE FUND', '2', '$100.00', '', '-$200.00']));
+  await open('overview');
+  assert.equal(await page.locator('#positionAlert').count(), 0);
+});
+
 test('体验示例文件不会写入账本', async () => {
   await open('import');
   await page.click('#btnDemoTxCsv');
