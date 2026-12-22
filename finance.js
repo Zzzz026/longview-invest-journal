@@ -366,9 +366,20 @@ export function computePortfolioSummary(state, latestFxCny, todayStr) {
  * 往下看距 52 周高点跌幅 (-10% / -20%)；往上看远期 P/E (24x / 26x)
  */
 // 标普估值只使用公开指数点数和报告倍数。报告未公布精确 EPS，反推值仅用于估算。
-// https://advantage.factset.com/hubfs/Website/Resources%20Section/Research%20Desk/Earnings%20Insight/EarningsInsight_121126.pdf (p.15)
-const REPORT = { date: '2026-12-11', close: 7046.57, multiple: 16.6 };
+// https://advantage.factset.com/hubfs/Website/Resources%20Section/Research%20Desk/Earnings%20Insight/EarningsInsight_121826A.pdf (p.16)
+// 此处仅为兜底。定时任务把最新一期写进 index.html，页面读取后由 setReport 换上。
+let REPORT = { date: '2026-12-18', close: 7196.6, multiple: 16.9 };
 const DAY = 86400000;
+
+export function validReport(r) {
+  return !!r && /^\d{4}-\d\d-\d\d$/.test(r.date) && Number.isFinite(Date.parse(r.date)) &&
+    Number.isFinite(r.close) && r.close > 0 && Number.isFinite(r.multiple) && r.multiple >= 8 && r.multiple <= 45;
+}
+export function setReport(r) {
+  if (!validReport(r) || r.date < REPORT.date) return false;
+  REPORT = { date: r.date, close: r.close, multiple: r.multiple };
+  return true;
+}
 
 export function signalBasis(sp, today) {
   const manual = Number(sp.forwardEpsConsensus);

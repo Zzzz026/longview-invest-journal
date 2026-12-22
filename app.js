@@ -9,6 +9,8 @@ import {
   formatQty,
   computePortfolioSummary,
   indexSignal,
+  setReport,
+  validReport,
   planFunds,
   previewStrategy,
   previewContributions,
@@ -17,8 +19,8 @@ import {
   validAccumulation,
   snapshotDrawdown,
   defenseTiers
-} from './finance.js?v=20261222-3';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-3';
+} from './finance.js?v=20261222-4';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-4';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -29,7 +31,7 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261222-3';
+} from './market-fx.js?v=20261222-4';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -37,12 +39,12 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261222-3';
+} from './cloud-sync.js?v=20261222-4';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
   renderMonthlyIncomeBarsSvg
-} from './charts.js?v=20261222-3';
+} from './charts.js?v=20261222-4';
 
 const STORAGE_STATE_KEY = 'longview_private_ledger_v1';
 const STORAGE_PREFS_KEY = 'longview_ui_prefs_v1';
@@ -3261,7 +3263,8 @@ function parseMacro(text,prior=null) {
   try {
     const m=JSON.parse(text);
     if (!Number.isSafeInteger(m.version) || m.version<1 || !day(m.calendarChecked) ||
-        (prior && (m.version<=prior.version || m.calendarChecked<prior.calendarChecked))) return null;
+        (m.estimate!==undefined && !validReport(m.estimate)) ||
+        (prior && (prior.estimate && !(m.estimate?.date>=prior.estimate.date) || m.version<=prior.version || m.calendarChecked<prior.calendarChecked))) return null;
     for (const key of Object.keys(macroLabels)) {
       const dates=m.calendar[key];
       if (!Array.isArray(dates) || dates.length>60 || !dates.every((d,i)=>day(d) && (!i || d>dates[i-1]))) return null;
@@ -3283,7 +3286,8 @@ function parseMacro(text,prior=null) {
     return m;
   } catch (_) {return null;}
 }
-const macroState={data:parseMacro(get('macroData')?.textContent),quotes:{},attempt:0,busy:false,missing:[],failed:false};
+const macroState={data:parseMacro(get('macroData')?.textContent),quotes:{},attempt:0,checked:Date.now(),busy:false,missing:[],failed:false};
+setReport(macroState.data?.estimate);
 function releaseCalendar() {
   const data=macroState.data;
   if (!data) return [];
@@ -3297,9 +3301,13 @@ function easternTime(stamp=Date.now()) {
 }
 async function refreshMacro(force=false) {
   const state=macroState;
-  if (ui.tab!=='info' || document.hidden || state.busy || (!force && Date.now()-state.attempt<290000)) return;
+  const info=ui.tab==='info';
+  if (document.hidden || state.busy) return;
+  // 估值基准影响灯色，长时间不关的页面在其他页签也每 6 小时核对一次。
+  if (info ? !force && Date.now()-state.attempt<290000 : Date.now()-state.checked<21600000) return;
   state.busy=true;
-  state.attempt=Date.now();
+  state.checked=Date.now();
+  if (info) state.attempt=state.checked;
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);
   const readSnapshot=async()=>{
     const response=await fetch('./index.html',{cache:'no-store',credentials:'omit',redirect:'error',signal:controller.signal});
@@ -3317,19 +3325,22 @@ async function refreshMacro(force=false) {
   };
   const button=get('refreshMacro');
   if (button) {button.disabled=true;button.textContent='正在更新…';}
-  const [snapshot,live]=await Promise.allSettled([readSnapshot(),fetchMacroQuotes()]);
+  const [snapshot,live]=await Promise.allSettled([readSnapshot(),info?fetchMacroQuotes():null]);
   clearTimeout(timer);
   state.busy=false;
   state.failed=snapshot.status==='rejected' || !navigator.onLine;
-  state.missing=[];
-  for (const k of ['vix','dxy']) {
+  if (info) state.missing=[];
+  if (info) for (const k of ['vix','dxy']) {
     const q=live.value?.[k];
     if (!q || q.time<(state.quotes[k]?.time||0)) state.missing.push(k);
     else state.quotes[k]=q;
   }
-  if (snapshot.value) state.data=snapshot.value;
+  if (snapshot.value) {
+    state.data=snapshot.value;
+    setReport(state.data.estimate);
+    return renderApp('refresh');
+  }
   if (ui.tab!=='info') return;
-  if (snapshot.value) return renderApp('refresh');
   const box=get('macroPanel');
   if (box) {
     const focus=document.activeElement?.id==='refreshMacro';
@@ -4529,7 +4540,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-3',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-4',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
