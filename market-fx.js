@@ -1,5 +1,5 @@
 /* 行情、交易所延迟标签及日汇率缓存。 */
-import { deriveHoldings } from './finance.js?v=20261222-2';
+import { deriveHoldings } from './finance.js?v=20261222-3';
 
 const FX_CACHE_KEY = 'longview_fx_cache_v1';
 const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
@@ -91,6 +91,47 @@ export async function fetchHistoricalUsdCny(dateStr) {
     }
   }
   throw new Error('未能获取该日公开参考汇率，可手动填写');
+}
+
+// 为一批日期查当日或最近前一工作日的汇率。查不到的日期不返回，由调用方提示。
+export async function fetchUsdCnyForDates(dates) {
+  const DAY = 86400000;
+  const iso = ms => new Date(ms).toISOString().slice(0, 10);
+  const wanted = [...new Set(dates)].sort();
+  const result = new Map();
+  // 每段不超过一年，避免接口对长区间抽样。
+  const groups = [];
+  for (const d of wanted) {
+    const group = groups.at(-1);
+    if (group && Date.parse(d) - Date.parse(group[0]) <= 350 * DAY) group.push(d);
+    else groups.push([d]);
+  }
+  await Promise.all(groups.map(async group => {
+    const range = iso(Date.parse(group[0]) - 10 * DAY) + '..' + group.at(-1);
+    for (const url of [
+      `https://api.frankfurter.dev/v1/${range}?base=USD&symbols=CNY`,
+      `https://api.frankfurter.app/${range}?from=USD&to=CNY`
+    ]) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) continue;
+        const rates = (await response.json())?.rates || {};
+        const days = Object.keys(rates).filter(d => Number(rates[d]?.CNY) > 1).sort();
+        for (const d of group) {
+          const day = days.filter(x => x <= d).at(-1);
+          if (day && Date.parse(d) - Date.parse(day) <= 10 * DAY) result.set(d, Number(rates[day].CNY));
+        }
+        if (group.every(d => result.has(d))) return;
+      } catch (_) {
+        // Try fallback endpoint.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }));
+  return result;
 }
 
 function describeDelay(items) {
@@ -350,7 +391,7 @@ export function applyLiveMarketToState(appState, liveData) {
 if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
   const scope = self.registration.scope;
   const prefix = 'longview-shell-' + new URL(scope).pathname + '@';
-  const bucket = prefix + '20261222-2';
+  const bucket = prefix + '20261222-3';
   const files = ['index.html','tokens.css','main.css','app.js','portfolio.json','market-fx.js',
     'finance.js','charts.js','csv-parser.js','cloud-sync.js','schwab_positions_sample.csv','schwab_transactions_sample.csv'];
   const allow = new Set(files.map(name=>new URL(name,scope).href));
