@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import * as u from '../scripts/update-market-data.mjs';
-import { setReport, signalBasis } from '../finance.js';
+import * as u from '../../scripts/update-market-data.mjs';
+import { setReport, signalBasis } from '../../finance.js';
 
 const old = { date: '2026-12-11', multiple: 16.6, close: 7046.57 };
 
@@ -50,7 +50,7 @@ test('利率：议息次日才更新，维持不变也记为新一次会议', ()
 });
 
 test('写回 index.html 后内容和换行格式不变', async () => {
-  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../../index.html', import.meta.url), 'utf8');
   const data = u.readBlock(html);
   const next = u.writeBlock(html, { ...data, version: data.version + 1 });
   assert.equal(next.replace(`"version": ${data.version + 1},`, `"version": ${data.version},`), html);
