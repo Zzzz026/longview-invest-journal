@@ -20,8 +20,8 @@ import {
   validAccumulation,
   snapshotDrawdown,
   defenseTiers
-} from './finance.js?v=20261222-4';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-4';
+} from './finance.js?v=20261222-5';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-5';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -32,7 +32,7 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261222-4';
+} from './market-fx.js?v=20261222-5';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -40,12 +40,12 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261222-4';
+} from './cloud-sync.js?v=20261222-5';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
   renderMonthlyIncomeBarsSvg
-} from './charts.js?v=20261222-4';
+} from './charts.js?v=20261222-5';
 
 const STORAGE_STATE_KEY = 'longview_private_ledger_v1';
 const STORAGE_PREFS_KEY = 'longview_ui_prefs_v1';
@@ -4590,7 +4590,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-4',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-5',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);

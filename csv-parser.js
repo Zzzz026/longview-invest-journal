@@ -6,7 +6,7 @@
    - 识别 9 位 CUSIP + "TREASURY BILL" 到期日、股息、NRA Tax Adj 预扣税、MoneyLink 入金
    ========================================================================== */
 
-import { symbolKey } from './finance.js?v=20261222-4';
+import { symbolKey } from './finance.js?v=20261222-5';
 
 export function parseCurrencyNumber(raw) {
   if (raw === null || raw === undefined) return 0;
