@@ -1,0 +1,47 @@
+name: 更新估值和宏观数据
+
+on:
+  schedule:
+    # 时间为 UTC。早间一次在美东 8:30 的数据发布之后，晚间一次在 16:15 的国债收益率发布之后。
+    - cron: '50 13 * * 1-5'
+    - cron: '23 22 * * 1-5'
+    # 周六补取周五较晚发布的 FactSet 周报。
+    - cron: '23 14 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: update-market-data
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+      - name: 取数并核对
+        id: update
+        run: node scripts/update-market-data.mjs
+      - name: 提交并发布
+        # 有数据过期时上一步会失败，但其余已更新的数据仍要发布。
+        if: always() && steps.update.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git diff --quiet -- index.html && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m '自动更新估值和宏观数据' -- index.html
+          git pull --rebase origin main
+          git push origin HEAD:main
+          # 自动任务推送的提交不会触发 Pages 发布，需要主动请求一次。
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds"
