@@ -6,6 +6,8 @@
    - 识别 9 位 CUSIP + "TREASURY BILL" 到期日、股息、NRA Tax Adj 预扣税、MoneyLink 入金
    ========================================================================== */
 
+import { symbolKey } from './finance.js?v=20261222-6';
+
 export function parseCurrencyNumber(raw) {
   if (raw === null || raw === undefined) return 0;
   let str = String(raw).trim();
@@ -36,6 +38,23 @@ export function normalizeSchwabDate(raw) {
   }
   const iso = firstPart.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (iso) return firstPart;
+  return null;
+}
+
+// 嘉信新版持仓表把列名写成 "Qty (Quantity)"、"Mkt Val (Market Value)"，统一取括号里的全称。
+function columnName(raw) {
+  const name = String(raw).trim().toLowerCase();
+  return name.match(/^(?:qty|mkt val) \((quantity|market value)\)$/)?.[1] || name;
+}
+
+// 表头前的说明行形如 "Positions for account ... as of 04:10 PM ET, 2026/12/21"
+function readAsOfDate(rows) {
+  for (const cell of rows.flat()) {
+    const ymd = cell.match(/as of\b.*?(\d{4})\/(\d{1,2})\/(\d{1,2})/i);
+    if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+    const mdy = cell.match(/as of\b.*?(\d{1,2}\/\d{1,2}\/\d{4})/i);
+    if (mdy) return normalizeSchwabDate(mdy[1]);
+  }
   return null;
 }
 
@@ -148,7 +167,7 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
   let csvType = null;
 
   for (let i = 0; i < Math.min(rows.length, 15); i++) {
-    const lowerCols = rows[i].map(c => c.toLowerCase());
+    const lowerCols = rows[i].map(columnName);
     if (lowerCols.includes('date') && lowerCols.includes('action') && lowerCols.includes('amount')) {
       headerIdx = i;
       csvType = 'transactions';
@@ -166,7 +185,7 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
   }
 
   const headers = rows[headerIdx].map(h => h.trim());
-  const colIndex = (name) => headers.findIndex(h => h.toLowerCase() === name.toLowerCase());
+  const colIndex = (name) => headers.findIndex(h => columnName(h) === name.toLowerCase());
 
   if (csvType === 'transactions') {
     const iDate = colIndex('Date');
@@ -347,6 +366,9 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
   const iCost = colIndex('Cost Basis');
 
   const updatedPositions = [];
+  const uncheckedPositions = [];
+  const quantities = {};
+  const ledgerNames = new Map((currentState.transactions || []).map(tx => [symbolKey(tx.symbol), String(tx.symbol || '').toUpperCase()]));
   let schwabCashUsd = null;
 
   for (let r = headerIdx + 1; r < rows.length; r++) {
@@ -354,31 +376,47 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
     const symRaw = (line[iSym] || '').trim();
     if (!symRaw) continue;
     const lowerSym = symRaw.toLowerCase();
-    if (lowerSym.includes('account total')) continue;
+    if (/\b(account|positions) total\b/.test(lowerSym)) continue;
     if (lowerSym.includes('cash & cash investments') || lowerSym === 'cash') {
       if (/[0-9]/.test(line[iMv] || '')) schwabCashUsd = parseCurrencyNumber(line[iMv]);
       continue;
     }
-    if (!/^[A-Z0-9][A-Z0-9.\-]{0,11}$/i.test(symRaw)) throw new Error('请核对持仓代码');
+    // 期权等品种账本不支持，列出来提示，不影响其他持仓。
+    if (!/^[A-Z0-9][A-Z0-9.\-/]{0,11}$/i.test(symRaw)) {
+      uncheckedPositions.push({ symbol: symRaw, reason: '期权等暂不支持的品种' });
+      continue;
+    }
+    const symbol = ledgerNames.get(symbolKey(symRaw)) || symRaw.toUpperCase().replace('/', '.');
     const qty = parseCurrencyNumber(line[iQty]);
     const price = parseCurrencyNumber(line[iPrice]);
     const mv = parseCurrencyNumber(line[iMv]);
     const cost = parseCurrencyNumber(line[iCost]);
 
     updatedPositions.push({
-      symbol: symRaw.toUpperCase(),
+      symbol,
       description: line[iDesc] || symRaw,
       quantity: qty,
       price,
       marketValueUsd: mv,
       costBasisUsd: cost
     });
+
+    if (/^(?=.*\d)[A-Z0-9]{9}$/i.test(symRaw)) {
+      uncheckedPositions.push({ symbol, reason: '短债或债券，请在「短债到期表」核对' });
+    } else if (!/\d/.test(line[iQty] || '')) {
+      uncheckedPositions.push({ symbol, reason: '账单没有写股数' });
+    } else {
+      quantities[symbol] = (quantities[symbol] || 0) + qty; // 多个账户持有同一只股票时合计
+    }
   }
 
   return {
     csvType: 'positions',
     headersFound: headers,
     updatedPositions,
+    uncheckedPositions,
+    quantities,
+    asOfDate: readAsOfDate(rows.slice(0, headerIdx)),
     schwabCashUsd
   };
 }
