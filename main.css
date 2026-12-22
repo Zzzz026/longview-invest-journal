@@ -1091,3 +1091,4 @@ details.card > summary {font-size:15px}
 #flowEditor ul {font-size:13px;padding-left:18px}
 #editBatch {height:auto;width:100%;margin:6px 0 12px}
 #editResult {white-space:pre-line;font-variant-numeric:tabular-nums}
+#mdCash {accent-color:var(--accent);width:18px;height:18px}

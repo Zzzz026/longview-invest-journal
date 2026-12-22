@@ -376,10 +376,21 @@ export function signalBasis(sp, today) {
   const date = hasManual ? sp.epsDate : REPORT.date;
   const age = (Date.parse(today) - Date.parse(date)) / DAY;
   const valid = hasManual ? (!date || (age >= 0 && age <= 90)) : age >= 0 && age <= 14;
+  const aged = !hasManual && age > 14 && age <= 120;
   return {
-    manual: hasManual, date, valid,
-    eps: valid ? (hasManual ? manual : REPORT.close / REPORT.multiple) : null
+    manual: hasManual, date, valid, aged,
+    eps: valid || aged ? (hasManual ? manual : REPORT.close / REPORT.multiple) : null
   };
+}
+
+// 周报过期后不直接熄灯。EPS 上下各浮动 15% 仍是同一灯色才沿用，否则按缺少估值处理。
+const EPS_BAND = 0.15;
+function settleBasis(basis, current, high, rules) {
+  if (!basis.aged || basis.valid) return basis;
+  const code = eps => evaluateTrafficLight({ current, high52w: high, forwardEpsConsensus: eps }, rules)?.code;
+  const mid = code(basis.eps);
+  const steady = !!mid && [1 - EPS_BAND, 1 + EPS_BAND].every(k => code(basis.eps * k) === mid);
+  return steady ? { ...basis, valid: true } : { ...basis, eps: null };
 }
 
 export function signalRules(r = {}) {
@@ -410,11 +421,11 @@ export function evaluateTrafficLight(sp500, rules) {
 }
 
 export function indexSignal(sp, rules, today) {
-  const basis = signalBasis(sp, today);
   const limits = signalRules(rules);
   const current = Number(sp.current);
   const high = Number(sp.high52w);
   const valid = Number.isFinite(high) && high >= current && current > 0;
+  const basis = settleBasis(signalBasis(sp, today), current, high, rules);
   const pe = valid && basis.valid ? current / basis.eps : null;
   const drawdown = valid ? (current / high - 1) * 100 : null;
   // 不复用旧报价下计算出来的 PE。

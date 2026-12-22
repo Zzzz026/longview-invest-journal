@@ -16,8 +16,8 @@ import {
   confirmedRound,
   validAccumulation,
   snapshotDrawdown
-} from './finance.js?v=20261218-swtimeout';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261218-swtimeout';
+} from './finance.js?v=20261222-lightfix';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-lightfix';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
@@ -27,7 +27,7 @@ import {
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261218-swtimeout';
+} from './market-fx.js?v=20261222-lightfix';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -35,12 +35,12 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261218-swtimeout';
+} from './cloud-sync.js?v=20261222-lightfix';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
   renderMonthlyIncomeBarsSvg
-} from './charts.js?v=20261218-swtimeout';
+} from './charts.js?v=20261222-lightfix';
 
 const STORAGE_STATE_KEY = 'longview_private_ledger_v1';
 const STORAGE_PREFS_KEY = 'longview_ui_prefs_v1';
@@ -129,6 +129,14 @@ function saveState() {
   }
 }
 
+// 公开汇率取不到时，用账本最近一笔真实汇率，不退回写死的示例值。
+function ledgerFx() {
+  const rows=[...(appState?.capitalFlows || []),...(appState?.transactions || [])]
+    .filter(t=>Number(t.fxCnyAtTx)>1 && /^\d{4}-\d{2}-\d{2}$/.test(t.date || '')).sort((a,b)=>a.date.localeCompare(b.date));
+  const last=rows.at(-1);
+  return last ? {rate:Number(last.fxCnyAtTx),asOf:last.date,source:'账本最近汇率'} : null;
+}
+
 async function loadInitialState() {
   try {
     const res = await fetch('./portfolio.json', { cache: 'no-cache' });
@@ -143,6 +151,7 @@ async function loadInitialState() {
     const raw = localStorage.getItem(STORAGE_STATE_KEY);
     storedVersion = raw;
     if (raw !== null) appState = prepareBackup(raw);
+    if (ledgerFx()) ui.fxInfo = ledgerFx();
   } catch (_) {
     blocked = true;
     notice('无法读取原账本，已停止自动保存。请检查浏览器存储，勿覆盖原始数据。');
@@ -725,7 +734,7 @@ function watchData() {
   const sp = appState.market.sp500;
   const model=planSignal(sp);
   if (appState.settings.accumulate && model.signal) {
-    const rules={red:'月度基础额保留一半，其余转防守',yellow:'月度基础额保留四分之三，其余转防守',
+    const rules={red:'月度基础额暂停投核心，全部转防守',yellow:'月度基础额一半投核心，一半转防守',
       green:'按基础额执行，结余先补防守缺口',blue:'仅定投日核对前收盘与本轮蓝灯额度',purple:'保留 1 倍基础定投，分档按已确认收盘核对'};
     model.signal.actionRule=rules[model.signal.code];
   }
@@ -806,7 +815,8 @@ function renderSignalCard() {
     !limits ? '请核对规则' : !valid ? '待更新指数' : '待补远期 EPS';
   const reason = !valid ? '没有有效点位或高点，暂不判灯。' :
     !basis.valid ? '估值基准已过期，暂只判断蓝灯和紫灯。请更新指标。' :
-    basis.manual ? '本机手填 EPS · '+esc(basis.date || '日期未记录') : 'FactSet 周报估算 · '+basis.date;
+    basis.manual ? '本机手填 EPS · '+esc(basis.date || '日期未记录') :
+    basis.aged ? 'FactSet 周报估算 · '+basis.date+' · 已超过两周，盈利上下浮动 15% 灯色不变，暂可沿用' : 'FactSet 周报估算 · '+basis.date;
   const closeText = closingObservation(sp) ? '收盘后报价' : sp.session==='market'?'盘中报价':'未确认收盘';
   const edge = edges[0];
   const records = readChanges().rows;
@@ -837,7 +847,7 @@ function renderSignalCard() {
   ${watch.open ? `<div class="light-info">
     <p>回撤 =（指数 ÷ ${appState.settings.accumulate && appState.settings.dipRound?'本轮锁定高点':'52 周高点'} − 1）× 100%。按未舍入的原值判灯，优先判断回撤。</p>
     ${limits ? `<p>紫灯 ≥ ${limits.deep}% 回撤 · 蓝灯 ≥ ${limits.dip}% 回撤。其余按远期 PE 判断，超过 ${limits.hot}× 为红灯，达到 ${limits.warm}× 为黄灯，否则为绿灯。${nav('settings','调整规则')}</p>` : ''}
-    <p>远期 PE = 指数 ÷ 未来 12 个月 EPS。${basis.manual ? '本机手填优先。确认后有效 90 天，清空后恢复周报估算。' : '用周报同期指数和公布的 PE 反推 EPS，存在舍入误差。报告超过 14 天需更新。'}${basis.eps ? ' 本次 EPS ≈ '+points(basis.eps)+'。' : ''}</p>
+    <p>远期 PE = 指数 ÷ 未来 12 个月 EPS。${basis.manual ? '本机手填优先。确认后有效 90 天，清空后恢复周报估算。' : '用周报同期指数和公布的 PE 反推 EPS，存在舍入误差。报告超过 14 天后，只有盈利上下浮动 15% 灯色都不变才沿用，最长 120 天。'}${basis.eps ? ' 本次 EPS ≈ '+points(basis.eps)+'。' : ''}</p>
     ${edges.map(e=>`<div class="split line"><span>${e.to.badge} · ${e.up?'上行':'下行'}${e.inclusive?'达到':'越过'}</span><strong>${points(e.level)} 点</strong></div>`).join('')}
     <label class="split line">仅收盘确认时提醒<input type="checkbox" id="closeOnly" ${watch.closeOnly?"checked":""}></label>
     <small>依行情源的时段与美东报价时间判断。开启后盘中只展示，比较本机两次有效收盘观察，未打开时不补发。</small>
@@ -1012,7 +1022,8 @@ function renderDetailTab(summary) {
   const satHealthCard = holding.symbol === summary.focus ? `<details class="card"><summary>季度复核 · ${esc(hc.lastCheckedQuarter || '待复核')}</summary>
     <label class="todo-item"><input type="checkbox" id="chkSatFraud" ${hc.noFraudRestatement?'checked':''}>已核对财报与重大重述</label>
     <label class="todo-item"><input type="checkbox" id="chkSatDc" ${hc.dcGrowthAndMarginHealthy?'checked':''}>已复核增长与利润率</label>
-    <small>${esc(hc.nextWatchEvent)}</small>
+    <div class="form-grid">${field('hcQuarter','已复核季度',hc.lastCheckedQuarter || '','text','maxlength="24" placeholder="例如 FY2027 Q3"')}
+      ${field('hcNext','下次关注事项',hc.nextWatchEvent || '','text','maxlength="80" placeholder="例如 下季财报日期"')}</div>
   </details>` : '';
 
   return `
@@ -1150,6 +1161,12 @@ function bindDetailEvents() {
     };
     chkFraud.addEventListener('change', onCheck);
     chkDc.addEventListener('change', onCheck);
+    for (const [id, key] of [['hcQuarter','lastCheckedQuarter'],['hcNext','nextWatchEvent']]) {
+      get(id)?.addEventListener('change', () => {
+        (appState.satelliteHealthCheck ||= {})[key] = value(id);
+        saveState();
+      });
+    }
   }
 }
 
@@ -1665,7 +1682,7 @@ function planOverview(summary) {
     <p>${split!=null ? `年度奖金单独分配 · ${Number(split)}% 核心 / ${100-Number(split)}% 直接短债` : '超额结余与年度奖金优先补满防守目标，余下全部投入核心'} · ${nav('sandbox','测算奖金')}</p>
     <div class="split line">在途 · 待到账核对<strong>${money(summary.inTransitUsd)}</strong></div>
     <div class="split line">A 池 · 过渡基金<strong>${money(summary.cashEtfUsd)}</strong></div>
-    <div class="split line">B 池 · 未到期短债估值<strong>${money(funds.pool)}</strong></div>
+    <div class="split line">B 池 · 未到期短债估值<strong>${money(funds.tbillPool)}</strong></div>
     <div class="split line">账内应急预留<strong>${money(funds.protectedUsd)}</strong></div>
     <small>在途资金与奖金单列，应急预留不重复计入资产。${funds.protectedUsd>funds.bank+funds.broker?'已结算现金不足以覆盖应急预留。':''}${nav('import','核对资金')}</small>
   </details>`;
@@ -3398,7 +3415,7 @@ function infoMarket() {
       ${metric('美元兑人民币',Number(fx.rate).toFixed(4))}
     </div>
     <div class="split line"><strong>${m.signal?.badge || '等待数据'}</strong><small>${!m.valid?'指数暂缺':!m.fresh?'最近快照':closingObservation(m.sp)?'收盘后报价':'盘中参考'} · ${esc(stamp)}</small></div>
-    <small>估值基准 · ${basis.manual?'手动 EPS':'FactSet 周报'} ${esc(basis.date || '无日期')}${basis.valid?'':' · 已失效'}。汇率 · ${esc(fx.source)} ${esc(fx.asOf || '日期未知')}。</small>
+    <small>估值基准 · ${basis.manual?'手动 EPS':'FactSet 周报'} ${esc(basis.date || '无日期')}${!basis.valid?' · 已失效':basis.aged?' · 较旧，灯色不受影响':''}。汇率 · ${esc(fx.source)} ${esc(fx.asOf || '日期未知')}。</small>
     <div class="actions"><button class="btn-link" data-refresh-info>刷新行情与汇率</button>${nav('trial','对照策略 →')}</div>`;
 }
 
@@ -4432,6 +4449,7 @@ function openAddDividendModal() {
         <input type="number" step="0.01" class="input-field num" id="mdTax" value="" />
       </div>
     </div>
+    <label class="split line"><span>同时增加券商现金<small>现金快照已包含这笔钱时取消勾选</small></span><input type="checkbox" id="mdCash" checked></label>
     <div style="display:flex; justify-content:flex-end; gap:8px;">
       <button type="button" class="btn-outline" id="modalCancel">取消</button>
       <button type="button" class="btn-primary" id="modalSaveDiv">保存记录</button>
@@ -4455,6 +4473,10 @@ function openAddDividendModal() {
         withholdingUsd: tax,
         netUsd: Math.max(0, gross - tax)
       });
+      if (get('mdCash').checked && gross > tax) {
+        appState.cashBalances.push({ id: `cash-div-${Date.now()}`, account: 'Schwab', status: 'settled', amountUsd: Number((gross - tax).toFixed(2)), label: '股息到账' });
+        recordHistoryPoint();
+      }
       saveState();
       closeModal();
       renderApp();
@@ -4475,7 +4497,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261218-swtimeout',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-lightfix',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);
@@ -4671,7 +4693,7 @@ async function runLiveSync(forceFx) {
       retryWithCurrentState = true;
       return;
     }
-    ui.fxInfo = fxData;
+    ui.fxInfo = fxData.source==='本地基准快照' && ledgerFx() || fxData;
     watch.live = false;
     if (live.sp500 || Object.keys(live.quotes || {}).length) {
       const changed = applyLiveMarketToState(appState, { ...live, ok: live.ok && targetSymbols.length > 0 });

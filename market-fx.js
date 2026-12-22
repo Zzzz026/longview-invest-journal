@@ -1,5 +1,5 @@
 /* 行情、交易所延迟标签及日汇率缓存。 */
-import { deriveHoldings } from './finance.js?v=20261218-swtimeout';
+import { deriveHoldings } from './finance.js?v=20261222-lightfix';
 
 const FX_CACHE_KEY = 'longview_fx_cache_v1';
 const QUOTE_CACHE_KEY = 'longview_live_quotes_v1';
@@ -350,7 +350,7 @@ export function applyLiveMarketToState(appState, liveData) {
 if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
   const scope = self.registration.scope;
   const prefix = 'longview-shell-' + new URL(scope).pathname + '@';
-  const bucket = prefix + '20261218-swtimeout';
+  const bucket = prefix + '20261222-lightfix';
   const files = ['index.html','tokens.css','main.css','app.js','portfolio.json','market-fx.js',
     'finance.js','charts.js','csv-parser.js','cloud-sync.js','schwab_positions_sample.csv','schwab_transactions_sample.csv'];
   const allow = new Set(files.map(name=>new URL(name,scope).href));
