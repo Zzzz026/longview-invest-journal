@@ -17,18 +17,19 @@ import {
   validAccumulation,
   snapshotDrawdown,
   defenseTiers
-} from './finance.js?v=20261222-2';
-import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-2';
+} from './finance.js?v=20261222-3';
+import { parseSchwabCsvPreview, readPlan } from './csv-parser.js?v=20261222-3';
 import {
   getLocalDateStr,
   collectLedgerSymbols,
   fetchDailyUsdCny,
   fetchHistoricalUsdCny,
+  fetchUsdCnyForDates,
   fetchLiveUsMarketData,
   fetchMacroQuotes,
   fetchPublicIndex,
   applyLiveMarketToState
-} from './market-fx.js?v=20261222-2';
+} from './market-fx.js?v=20261222-3';
 import {
   TRUST_MARKER, trustId, rememberDevice, recallDevice, forgetDevice,
   loadGistSyncConfig,
@@ -36,12 +37,12 @@ import {
   clearGistSyncConfig,
   pushLedgerToGist,
   pullLedgerFromGist
-} from './cloud-sync.js?v=20261222-2';
+} from './cloud-sync.js?v=20261222-3';
 import {
   renderInvestedVsValueSvg,
   renderHoldingPriceSvg,
   renderMonthlyIncomeBarsSvg
-} from './charts.js?v=20261222-2';
+} from './charts.js?v=20261222-3';
 
 const STORAGE_STATE_KEY = 'longview_private_ledger_v1';
 const STORAGE_PREFS_KEY = 'longview_ui_prefs_v1';
@@ -2687,8 +2688,13 @@ function renderImportTab(summary) {
           <div class="num" style="font-size:12.5px; margin-bottom:10px;">
             识别到：新增买卖 <strong>${pv.newTrades.length}</strong> 笔 · 新增入金/出金 <strong>${pv.newDeposits.length}</strong> 笔 · 新增股息/利息 <strong>${pv.newDividends.length}</strong> 笔 · 新增 T-bill <strong>${pv.newTbills.length}</strong> 笔
           </div>
+          ${pv.fxStatus ? `<p class="${pv.fxMissing ? 'warn-text' : 'muted'}" id="csvFxStatus" role="status">${escapeHtml(pv.fxStatus)}</p>` : ''}
+          ${pv.unhandled.length ? `<details id="csvUnhandled" open><summary>${pv.unhandled.length} 条记录不会写入账本，请自行核对</summary>${pv.unhandled.map(u=>`
+            <div class="split line"><span>${escapeHtml([u.date,u.action,u.symbol].filter(Boolean).join(' · '))}
+              <small>${escapeHtml(u.reason)}${u.quantity ? ' · 数量 '+formatQty(u.quantity) : ''}</small></span>
+              <strong>${u.amount ? formatMoney(u.amount,'USD',true) : '—'}</strong></div>`).join('')}</details>` : ''}
           <div style="display:flex; gap:8px;">
-            <button type="button" class="btn-primary" id="btnCommitCsv">确认写入账本</button>
+            <button type="button" class="btn-primary" id="btnCommitCsv" ${pv.fxPending ? 'disabled' : ''}>确认写入账本</button>
             <button type="button" class="btn-outline" id="btnCancelCsv">取消</button>
           </div>
         </div>
@@ -2835,10 +2841,31 @@ function bindImportEvents() {
   const dropzone = document.getElementById('csvDropzone');
   const fileInput = document.getElementById('csvFileInput');
 
+  // 按每笔日期补历史汇率。查不到就留空，不拿今天的汇率充数。
+  const fillCsvFx = async pv => {
+    const rows = [...pv.newDeposits, ...pv.newTrades];
+    if (!rows.length) return;
+    pv.fxPending = true;
+    pv.fxStatus = '正在按日期查询历史汇率…';
+    renderApp();
+    const rates = await fetchUsdCnyForDates(rows.map(r => r.date));
+    for (const r of rows) {
+      if (rates.has(r.date)) r.fxCnyAtTx = rates.get(r.date);
+      else delete r.fxCnyAtTx;
+    }
+    pv.fxPending = false;
+    pv.fxMissing = pv.newDeposits.filter(r => !r.fxCnyAtTx).length;
+    pv.fxStatus = pv.fxMissing
+      ? `${pv.fxMissing} 笔出入金没查到当日汇率，写入后显示「未记录汇率」，人民币回报暂按最新汇率计算。可稍后在「核对出入金」里更正。`
+      : rows.every(r => r.fxCnyAtTx) ? '已按每笔日期填入历史汇率。' : '出入金已按日期填入历史汇率，部分成交未查到汇率。';
+    if (ui.csvPreview === pv) renderApp();
+  };
+
   const handleCsvText = (text) => {
     try {
       ui.csvError = null;
       ui.csvPreview = parseSchwabCsvPreview(text, appState, ui.fxInfo.rate);
+      if (ui.csvPreview.csvType === 'transactions') fillCsvFx(ui.csvPreview);
     } catch (err) {
       ui.csvPreview = null;
       ui.csvError = err.message || 'CSV 解析异常';
@@ -2883,7 +2910,7 @@ function bindImportEvents() {
   if (commitBtn) {
     commitBtn.addEventListener('click', () => {
       const pv = ui.csvPreview;
-      if (!pv || pv.demo) return;
+      if (!pv || pv.demo || pv.fxPending) return;
       lastEntry = null;
       if (pv.csvType === 'transactions') {
         appState.transactions.push(...pv.newTrades);
@@ -4502,7 +4529,7 @@ async function prepareOffline() {
     status.textContent = navigator.onLine ? '已备好离线页面' : '离线 · 使用本机账本';
   };
   try {
-    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-2',{type:'module',scope:'./',updateViaCache:'none'});
+    await navigator.serviceWorker.register('./market-fx.js?offline=20261222-3',{type:'module',scope:'./',updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     refreshStatus();
     window.addEventListener('offline',refreshStatus);

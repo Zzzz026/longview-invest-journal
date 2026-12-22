@@ -104,13 +104,14 @@ export function classifySchwabAction(action, symbol, description) {
   if (act.includes('nra tax') || act.includes('foreign tax') || act.includes('withholding') || act.includes('tax adj')) {
     return 'tax';
   }
-  if (act.includes('dividend')) {
+  // 再投资分两行：现金收入（Qual Div Reinvest 等）记为收入，Reinvest Shares 才是买入。
+  if (act.includes('dividend') || act.includes('cap gain') || (/\bdiv\b/.test(act) && !act.includes('adj'))) {
     return 'dividend';
   }
   if (act.includes('interest')) {
     return 'interest';
   }
-  if (isTbill && (act.includes('buy') || act.includes('redemption') || act.includes('matured'))) {
+  if (isTbill && (act.includes('buy') || act.includes('sell') || act.includes('redemption') || act.includes('matured'))) {
     return 'tbill';
   }
   if (act.includes('buy') || act.includes('sell') || act.includes('reinvest')) {
@@ -123,6 +124,14 @@ export function makeTxSignature(date, action, symbol, quantity, amount) {
   const q = Number(quantity || 0).toFixed(4);
   const a = Number(amount || 0).toFixed(2);
   return `${date}|${(action || '').trim().toUpperCase()}|${(symbol || '').trim().toUpperCase()}|${q}|${a}`;
+}
+
+function unhandledReason(kind, action) {
+  if (/split/i.test(action)) return '拆股或并股，账本股数不会自动调整';
+  if (kind === 'tbill') return '短债兑付或卖出，请在「短债到期表」核对到账';
+  if (kind === 'trade') return '代码、数量或价格不完整，或为暂不支持的品种（如期权）';
+  if (kind === 'deposit') return '没有金额，可能是证券转入或转出';
+  return '暂不支持的记录类型';
 }
 
 /**
@@ -169,39 +178,38 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
     const iFees = colIndex('Fees & Comm');
     const iAmt = colIndex('Amount');
 
-    const existingSigs = new Set();
+    // 按出现次数去重：账本已有几笔就跳过几笔，同日同价的分笔成交不会被合并。
+    const existingSigs = new Map();
+    const countSig = sig => existingSigs.set(sig, (existingSigs.get(sig) || 0) + 1);
     for (const tx of currentState.transactions || []) {
-      existingSigs.add(makeTxSignature(tx.date, tx.action, tx.symbol, tx.quantity, tx.amount));
+      countSig(makeTxSignature(tx.date, tx.action, tx.symbol, tx.quantity, tx.amount));
     }
     for (const fl of currentState.capitalFlows || []) {
-      existingSigs.add(makeTxSignature(fl.date, fl.type === 'withdrawal' ? 'WITHDRAWAL' : 'DEPOSIT', '', 0, fl.amountUsd));
+      countSig(makeTxSignature(fl.date, fl.type === 'withdrawal' ? 'WITHDRAWAL' : 'DEPOSIT', '', 0, fl.amountUsd));
     }
-    for (const dv of currentState.dividends || []) {
-      if (dv.rawSig) existingSigs.add(dv.rawSig);
-    }
-
     const oldIncome = new Map();
     for (const dv of currentState.dividends || []) {
-      for (const sig of dv.rawSigs || []) existingSigs.add(sig);
+      for (const sig of dv.rawSigs || (dv.rawSig ? [dv.rawSig] : [])) countSig(sig);
       if (dv.rawSig && !dv.rawSigs) oldIncome.set(dv.date + '|' + dv.symbol, dv);
     }
     for (const bill of currentState.tbills || []) {
-      if (bill.rawSig) existingSigs.add(bill.rawSig);
+      if (bill.rawSig) countSig(bill.rawSig);
     }
 
     const newTrades = [];
     const newDeposits = [];
     const newIncomeRaw = [];
     const newTbills = [];
+    const unhandled = [];
+    const matchedBills = new Set();
+    let firstDate = '';
+    let lastDate = '';
     let skippedDuplicates = 0;
 
     for (let r = headerIdx + 1; r < rows.length; r++) {
       const line = rows[r];
       const firstCell = (line[0] || '').toLowerCase();
       if (firstCell.includes('total') || firstCell.includes('transactions for')) continue;
-
-      const date = normalizeSchwabDate(line[iDate]);
-      if (!date) continue;
 
       const action = line[iAction] || '';
       const symbol = (line[iSym] || '').trim().toUpperCase();
@@ -210,6 +218,14 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
       const price = Math.abs(parseCurrencyNumber(line[iPrice]));
       const fees = Math.abs(parseCurrencyNumber(line[iFees]));
       const amount = parseCurrencyNumber(line[iAmt]);
+      const date = normalizeSchwabDate(line[iDate]);
+      const skip = reason => unhandled.push({ date: date || line[iDate] || '', action, symbol, description, quantity, amount, reason });
+      if (!date || !(Date.parse(date + 'T00:00:00Z') > 0) || new Date(date + 'T00:00:00Z').toISOString().slice(0, 10) !== date) {
+        if (action) skip('日期无法识别');
+        continue;
+      }
+      firstDate ||= date;
+      lastDate = date;
 
       const kind = classifySchwabAction(action, symbol, description);
       const sig = kind === 'deposit'
@@ -219,17 +235,23 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
       const old = oldIncome.get(date + '|' + (symbol || 'T-BILL'));
       const legacyMatch = old && (kind === 'tax' ? old.withholdingUsd === Math.abs(amount)
         : ['interest', 'dividend'].includes(kind) && old.grossUsd === amount);
-      const sameBill = kind === 'tbill' && (currentState.tbills || []).some(b =>
-        !b.rawSig && b.cusip === symbol && b.purchaseDate === date && b.costUsd === Math.abs(amount));
-      if (existingSigs.has(sig) || legacyMatch || sameBill) {
+      const sameBill = kind === 'tbill' && (currentState.tbills || []).find(b =>
+        !b.rawSig && !matchedBills.has(b) && b.cusip === symbol && b.purchaseDate === date && b.costUsd === Math.abs(amount));
+      const known = existingSigs.get(sig) || 0;
+      if (known || legacyMatch || sameBill) {
+        if (known) existingSigs.set(sig, known - 1);
+        else if (sameBill) matchedBills.add(sameBill);
         skippedDuplicates++;
         continue;
       }
 
-      existingSigs.add(sig);
-      if (new Date(date + 'T00:00:00Z').toISOString().slice(0, 10) !== date) throw new Error('请核对交易日期');
-      if (kind === 'trade') {
-        if (!/^[A-Z0-9][A-Z0-9.\-]{0,11}$/.test(symbol) || !quantity || !(price || amount)) throw new Error('请核对交易代码、数量和价格');
+      if (kind === 'interest' && amount < 0) {
+        skip('利息支出（如融资利息），不计入收入或预扣税');
+      } else if (kind === 'trade') {
+        if (!/^[A-Z0-9][A-Z0-9.\-]{0,11}$/.test(symbol) || !quantity || !(price || amount)) {
+          skip(unhandledReason(kind, action));
+          continue;
+        }
         newTrades.push({
           id: `csv-tx-${Date.now()}-${r}`,
           date,
@@ -255,26 +277,28 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
         });
       } else if (kind === 'dividend' || kind === 'tax' || kind === 'interest') {
         newIncomeRaw.push({ date, action, symbol: symbol || 'T-BILL', description, amount, kind, sig });
-      } else if (kind === 'tbill') {
-        if (action.toLowerCase().includes('buy')) {
-          const mat = extractMaturityFromDesc(description) || date;
-          const face = quantity >= 100 ? quantity : (quantity > 0 ? quantity * 1000 : Math.round(Math.abs(amount) / 100) * 100);
-          const cost = Math.abs(amount);
-          const days = Math.max(1, (new Date(mat) - new Date(date)) / 86400000);
-          const estYield = cost > 0 ? (((face - cost) / cost) * (365 / days) * 100) : 4.15;
-          newTbills.push({
-            id: `tb-${symbol}-${mat}`,
-            rawSig: sig,
-            cusip: symbol || 'TREASURY',
-            purchaseDate: date,
-            maturityDate: mat,
-            faceValueUsd: face || 1000,
-            costUsd: cost,
-            yieldPct: Number(estYield.toFixed(2))
-          });
-        }
+      } else if (kind === 'tbill' && action.toLowerCase().includes('buy')) {
+        const mat = extractMaturityFromDesc(description) || date;
+        const face = quantity >= 100 ? quantity : (quantity > 0 ? quantity * 1000 : Math.round(Math.abs(amount) / 100) * 100);
+        const cost = Math.abs(amount);
+        const days = Math.max(1, (new Date(mat) - new Date(date)) / 86400000);
+        const estYield = cost > 0 ? (((face - cost) / cost) * (365 / days) * 100) : 4.15;
+        newTbills.push({
+          id: `tb-${symbol}-${mat}`,
+          rawSig: sig,
+          cusip: symbol || 'TREASURY',
+          purchaseDate: date,
+          maturityDate: mat,
+          faceValueUsd: face || 1000,
+          costUsd: cost,
+          yieldPct: Number(estYield.toFixed(2))
+        });
+      } else {
+        skip(unhandledReason(kind, action));
       }
     }
+    // 嘉信导出从新到旧。同一天先买后卖须按发生顺序写入，否则卖出会找不到持仓。
+    if (firstDate >= lastDate) newTrades.reverse();
 
     // 合并同日期同标的的股息与 NRA Tax Adj 预扣税
     const incomeMap = new Map();
@@ -309,6 +333,7 @@ export function parseSchwabCsvPreview(csvText, currentState, fallbackFx) {
       newDeposits,
       newDividends: Array.from(incomeMap.values()),
       newTbills,
+      unhandled,
       skippedDuplicates
     };
   }
